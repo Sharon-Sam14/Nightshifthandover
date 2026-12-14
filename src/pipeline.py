@@ -1,0 +1,498 @@
+"""Streaming, site-partitioned multiprocessing pipeline for DigiPlus NOC Handover."""
+
+import argparse
+import csv
+import json
+import multiprocessing as mp
+import time
+import uuid
+import zlib
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+
+from src.config import (
+    DATA_DIR,
+    DAY2_START_SLOT,
+    GB_DIVISOR,
+    HANDOVER_REF,
+    INTERVAL_SECONDS,
+    IST,
+    START_UTC,
+    TOTAL_SLOTS,
+    VENDOR_PRB_SCALE,
+)
+from src.db import get_connection, init_db, save_results
+
+
+def parse_utc_iso(ts_str: str) -> datetime:
+    """Parse ISO-8601 UTC timestamp ending in 'Z'."""
+    return datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+
+
+def ts_to_slot(dt: datetime) -> int:
+    """Convert UTC datetime to 0..575 5-minute slot index."""
+    return int((dt - START_UTC).total_seconds() // INTERVAL_SECONDS)
+
+
+def slot_to_iso(slot: int) -> str:
+    """Convert 5-minute slot index back to ISO-8601 UTC string."""
+    dt = START_UTC + timedelta(seconds=slot * INTERVAL_SECONDS)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def load_cells() -> dict[str, dict]:
+    """Load cells.csv metadata (480 cells)."""
+    cells = {}
+    with (DATA_DIR / "cells.csv").open("r", encoding="utf-8", newline="") as f:
+        for row in csv.DictReader(f):
+            decomm_dt = parse_utc_iso(row["decommissioned_at"]) if row["decommissioned_at"] else None
+            cells[row["cell_id"]] = {
+                "cell_id": row["cell_id"],
+                "site_id": row["site_id"],
+                "cluster": row["cluster"],
+                "vendor": row["vendor"],
+                "band_mhz": int(row["band_mhz"]),
+                "status": row["status"],
+                "decommissioned_at": row["decommissioned_at"] or None,
+                "decomm_dt": decomm_dt,
+            }
+    return cells
+
+
+def load_maintenance() -> dict[str, list[dict]]:
+    """Load maintenance.csv and convert IST (UTC+05:30) windows to UTC (Rule R6)."""
+    windows: dict[str, list[dict]] = defaultdict(list)
+    with (DATA_DIR / "maintenance.csv").open("r", encoding="utf-8", newline="") as f:
+        for row in csv.DictReader(f):
+            start_utc = datetime.strptime(row["start_ist"], "%Y-%m-%d %H:%M").replace(tzinfo=IST).astimezone(timezone.utc)
+            end_utc = datetime.strptime(row["end_ist"], "%Y-%m-%d %H:%M").replace(tzinfo=IST).astimezone(timezone.utc)
+            windows[row["site_id"]].append(
+                {
+                    "ticket": row["ticket"],
+                    "activity": row["activity"],
+                    "start_utc": start_utc,
+                    "end_utc": end_utc,
+                }
+            )
+    return dict(windows)
+
+
+def process_site_group(
+    site_rows: dict[str, list[tuple]],
+    cells_meta: dict[str, dict],
+    maint_windows: dict[str, list[dict]],
+) -> dict:
+    """
+    Process all cells belonging to a subset of sites independently.
+    Implements Rules R1-R7, decommissioned filtering, and Day 2 sleeping-cell detection.
+    """
+    clean_rows = 0
+    total_bytes = 0
+    prb_sum = 0.0
+    prb_count = 0
+    incidents_out = []
+    sleeping_out = []
+    cell_matrix_out = []
+
+    # Group cell metadata by site_id so we also account for cells with missing intervals
+    site_to_cells: dict[str, list[dict]] = defaultdict(list)
+    for c in cells_meta.values():
+        if c["site_id"] in site_rows:
+            site_to_cells[c["site_id"]].append(c)
+
+    for site_id, site_cells in site_to_cells.items():
+        # Index raw rows by cell_id for this site
+        raw_by_cell: dict[str, list[tuple]] = defaultdict(list)
+        for item in site_rows[site_id]:
+            raw_by_cell[item[0]].append(item)
+
+        site_cell_runs = []  # (start_slot, end_slot_excl, cell_id)
+        site_cluster = site_cells[0]["cluster"]
+        site_vendor = site_cells[0]["vendor"]
+
+        for cell in site_cells:
+            cid = cell["cell_id"]
+            vendor = cell["vendor"]
+            prb_scale = VENDOR_PRB_SCALE[vendor]
+            decomm_dt = cell["decomm_dt"]
+
+            # Rule R1: Deduplicate (cell_id, ts) keeping highest ingest_seq
+            dedup: dict[str, tuple[int, int, str, int]] = {}
+            for _, ts_str, seq, dl_bytes, prb_raw, avail_sec in raw_by_cell.get(cid, []):
+                prev = dedup.get(ts_str)
+                if prev is None or seq > prev[0]:
+                    dedup[ts_str] = (seq, dl_bytes, prb_raw, avail_sec)
+
+            clean_rows += len(dedup)
+
+            # Rule R2: Sort readings by UTC timestamp before computing deltas or runs
+            sorted_readings = sorted(
+                ((parse_utc_iso(ts_str), vals) for ts_str, vals in dedup.items()),
+                key=lambda x: x[0],
+            )
+
+            # Prepare 576-slot timeline & Day 1 vs Day 2 hourly accumulators
+            slots = ["M"] * TOTAL_SLOTS
+            if decomm_dt is not None:
+                decomm_slot = max(0, ts_to_slot(decomm_dt) + 1)
+                for s in range(decomm_slot, TOTAL_SLOTS):
+                    slots[s] = "X"
+
+            hourly_bytes = [0] * 48
+            hourly_avail_pos = [0] * 48
+            hourly_prb_sum = [0.0] * 48
+            hourly_prb_cnt = [0] * 48
+
+            prev_dl: int | None = None
+            cell_bytes = 0
+            cell_prb_sum = 0.0
+            cell_prb_cnt = 0
+            down_slots: list[int] = []
+
+            for dt, (_, dl_bytes, prb_raw, avail_sec) in sorted_readings:
+                slot = ts_to_slot(dt)
+                if not (0 <= slot < TOTAL_SLOTS):
+                    continue
+
+                # Ignore readings after decommissioned_at (UTC)
+                if decomm_dt is not None and dt > decomm_dt:
+                    slots[slot] = "X"
+                    continue
+
+                # Rule R3: Traffic delta (current - prev; if counter reset/drop, use current; first = 0)
+                if prev_dl is None:
+                    delta = 0
+                elif dl_bytes < prev_dl:
+                    delta = dl_bytes
+                else:
+                    delta = dl_bytes - prev_dl
+                prev_dl = dl_bytes
+
+                cell_bytes += delta
+                total_bytes += delta
+
+                hour_idx = slot // 12
+                hourly_bytes[hour_idx] += delta
+                if avail_sec > 0:
+                    hourly_avail_pos[hour_idx] += 1
+
+                # Rule R7: Normalize prb_util to 0-100%, exclude empty/null
+                if prb_raw != "":
+                    prb_val = float(prb_raw) * prb_scale
+                    prb_sum += prb_val
+                    prb_count += 1
+                    cell_prb_sum += prb_val
+                    cell_prb_cnt += 1
+                    hourly_prb_sum[hour_idx] += prb_val
+                    hourly_prb_cnt[hour_idx] += 1
+
+                # Rule R4: Down ONLY when avail_sec == 0 (missing != down)
+                if avail_sec == 0:
+                    slots[slot] = "D"
+                    down_slots.append(slot)
+                else:
+                    slots[slot] = "H"
+
+            # Rule R5: Identify runs of 2+ consecutive down intervals for this cell
+            if down_slots:
+                run_start = down_slots[0]
+                run_prev = down_slots[0]
+                for s in down_slots[1:]:
+                    if s == run_prev + 1:
+                        run_prev = s
+                    else:
+                        if run_prev - run_start + 1 >= 2:
+                            site_cell_runs.append((run_start, run_prev + 1, cid))
+                        run_start = s
+                        run_prev = s
+                if run_prev - run_start + 1 >= 2:
+                    site_cell_runs.append((run_start, run_prev + 1, cid))
+
+            # Sleeping-cell detection (Day 2):
+            # Active cell with avail_sec > 0 and near-zero traffic (<0.005 GB/hr) in hours
+            # where Day 1 had normal traffic (>=0.05 GB/hr), excluding cells quiet on both days.
+            is_sleeping = 0
+            if decomm_dt is None:
+                d1_gb = [round(hourly_bytes[h] / GB_DIVISOR, 4) for h in range(24)]
+                d2_gb = [round(hourly_bytes[24 + h] / GB_DIVISOR, 4) for h in range(24)]
+                d1_prb = [
+                    round(hourly_prb_sum[h] / hourly_prb_cnt[h], 2) if hourly_prb_cnt[h] else 0.0
+                    for h in range(24)
+                ]
+                d2_prb = [
+                    round(hourly_prb_sum[24 + h] / hourly_prb_cnt[24 + h], 2) if hourly_prb_cnt[24 + h] else 0.0
+                    for h in range(24)
+                ]
+
+                quiet_hours = [
+                    h
+                    for h in range(24)
+                    if hourly_avail_pos[24 + h] > 0
+                    and d1_gb[h] >= 0.05
+                    and d2_gb[h] < 0.005
+                ]
+                if len(quiet_hours) >= 4:
+                    is_sleeping = 1
+                    for h in quiet_hours:
+                        for s in range(DAY2_START_SLOT + h * 12, DAY2_START_SLOT + (h + 1) * 12):
+                            if slots[s] == "H":
+                                slots[s] = "S"
+                    sleeping_out.append(
+                        {
+                            "cell_id": cid,
+                            "site_id": site_id,
+                            "cluster": cell["cluster"],
+                            "vendor": vendor,
+                            "band_mhz": cell["band_mhz"],
+                            "quiet_hours_count": len(quiet_hours),
+                            "day1_hourly_gb": d1_gb,
+                            "day2_hourly_gb": d2_gb,
+                            "day1_hourly_prb": d1_prb,
+                            "day2_hourly_prb": d2_prb,
+                            "day1_total_gb": round(sum(d1_gb), 2),
+                            "day2_total_gb": round(sum(d2_gb), 2),
+                            "evidence": (
+                                f"Day 2 near-zero traffic (<0.005 GB/hr) with avail_sec>0 for "
+                                f"{len(quiet_hours)}h where Day 1 averaged "
+                                f"{round(sum(d1_gb[h] for h in quiet_hours) / len(quiet_hours), 3)} GB/hr"
+                            ),
+                        }
+                    )
+
+            cell_matrix_out.append(
+                {
+                    "cell_id": cid,
+                    "site_id": site_id,
+                    "cluster": cell["cluster"],
+                    "vendor": vendor,
+                    "band_mhz": cell["band_mhz"],
+                    "status": cell["status"],
+                    "decommissioned_at": cell["decommissioned_at"],
+                    "is_sleeping": is_sleeping,
+                    "total_gb": round(cell_bytes / GB_DIVISOR, 2),
+                    "mean_prb": round(cell_prb_sum / cell_prb_cnt, 2) if cell_prb_cnt else 0.0,
+                    "down_intervals": len(down_slots),
+                    "missing_intervals": slots.count("M"),
+                    "slots": "".join(slots),
+                }
+            )
+
+        # Rule R5 (cont.): Merge overlapping down runs on the same site_id into 1 site incident
+        if site_cell_runs:
+            site_cell_runs.sort(key=lambda r: (r[0], r[1]))
+            merged: list[tuple[int, int, set[str]]] = []
+            cur_s, cur_e, cur_cid = site_cell_runs[0]
+            cur_cells = {cur_cid}
+            for s, e, cid in site_cell_runs[1:]:
+                if s < cur_e:  # strictly overlapping intervals [s, e)
+                    cur_e = max(cur_e, e)
+                    cur_cells.add(cid)
+                else:
+                    merged.append((cur_s, cur_e, cur_cells))
+                    cur_s, cur_e, cur_cells = s, e, {cid}
+            merged.append((cur_s, cur_e, cur_cells))
+
+            site_maint = maint_windows.get(site_id, [])
+            cell_lookup = {c["cell_id"]: c for c in cell_matrix_out if c["site_id"] == site_id}
+
+            for s_slot, e_slot, aff_cells in merged:
+                inc_start = START_UTC + timedelta(seconds=s_slot * INTERVAL_SECONDS)
+                inc_end = START_UTC + timedelta(seconds=e_slot * INTERVAL_SECONDS)
+
+                # Rule R6: Incident 100% inside a maintenance window -> planned, else unplanned
+                matched_maint = None
+                for mw in site_maint:
+                    if mw["start_utc"] <= inc_start and inc_end <= mw["end_utc"]:
+                        matched_maint = mw
+                        break
+
+                classification = "planned" if matched_maint else "unplanned"
+                if classification == "planned":
+                    for cid in aff_cells:
+                        sl = list(cell_lookup[cid]["slots"])
+                        for idx in range(s_slot, e_slot):
+                            if sl[idx] == "D":
+                                sl[idx] = "P"
+                        cell_lookup[cid]["slots"] = "".join(sl)
+
+                incidents_out.append(
+                    {
+                        "site_id": site_id,
+                        "cluster": site_cluster,
+                        "vendor": site_vendor,
+                        "start_ts": slot_to_iso(s_slot),
+                        "end_ts": slot_to_iso(e_slot),
+                        "duration_min": (e_slot - s_slot) * 5,
+                        "affected_cells": sorted(aff_cells),
+                        "cell_count": len(aff_cells),
+                        "classification": classification,
+                        "ticket": matched_maint["ticket"] if matched_maint else None,
+                        "activity": matched_maint["activity"] if matched_maint else None,
+                    }
+                )
+
+    return {
+        "clean_rows": clean_rows,
+        "total_bytes": total_bytes,
+        "prb_sum": prb_sum,
+        "prb_count": prb_count,
+        "incidents": incidents_out,
+        "sleeping_cells": sleeping_out,
+        "cell_matrix": cell_matrix_out,
+    }
+
+
+def worker_loop(
+    in_queue: mp.Queue,
+    out_queue: mp.Queue,
+    cells_meta: dict[str, dict],
+    maint_windows: dict[str, list[dict]],
+) -> None:
+    """Worker process: receives batched site rows, processes each site independently."""
+    site_rows: dict[str, list[tuple]] = defaultdict(list)
+    while True:
+        batch = in_queue.get()
+        if batch is None:
+            break
+        for site_id, row_tuple in batch:
+            site_rows[site_id].append(row_tuple)
+
+    result = process_site_group(site_rows, cells_meta, maint_windows)
+    out_queue.put(result)
+
+
+def run_pipeline(workers: int) -> dict:
+    """Stream kpi_5min.csv, partition by site_id across N workers, and persist to SQLite."""
+    t0 = time.perf_counter()
+    correlation_id = str(uuid.uuid4())[:8]
+
+    cells_meta = load_cells()
+    maint_windows = load_maintenance()
+    cell_to_site = {cid: c["site_id"] for cid, c in cells_meta.items()}
+
+    in_queues: list[mp.Queue] = [mp.Queue(maxsize=64) for _ in range(workers)]
+    out_queue: mp.Queue = mp.Queue()
+    procs = [
+        mp.Process(
+            target=worker_loop,
+            args=(in_queues[i], out_queue, cells_meta, maint_windows),
+        )
+        for i in range(workers)
+    ]
+    for p in procs:
+        p.start()
+
+    # Stream kpi_5min.csv row-by-row via csv.DictReader (never load full file into memory)
+    buffers: list[list[tuple]] = [[] for _ in range(workers)]
+    batch_size = 500
+    raw_rows = 0
+
+    with (DATA_DIR / "kpi_5min.csv").open("r", encoding="utf-8", newline="") as f:
+        for row in csv.DictReader(f):
+            raw_rows += 1
+            cid = row["cell_id"]
+            site_id = cell_to_site[cid]
+            part = zlib.crc32(site_id.encode("utf-8")) % workers
+            buffers[part].append(
+                (
+                    site_id,
+                    (
+                        cid,
+                        row["ts"],
+                        int(row["ingest_seq"]),
+                        int(row["dl_bytes_total"]),
+                        row["prb_util"].strip(),
+                        int(row["avail_sec"]),
+                    ),
+                )
+            )
+            if len(buffers[part]) >= batch_size:
+                in_queues[part].put(buffers[part])
+                buffers[part] = []
+
+    for i in range(workers):
+        if buffers[i]:
+            in_queues[i].put(buffers[i])
+        in_queues[i].put(None)
+
+    # Collect results from all workers
+    clean_rows = 0
+    total_bytes = 0
+    prb_sum = 0.0
+    prb_count = 0
+    incidents = []
+    sleeping_cells = []
+    cell_matrix = []
+
+    for _ in range(workers):
+        res = out_queue.get()
+        clean_rows += res["clean_rows"]
+        total_bytes += res["total_bytes"]
+        prb_sum += res["prb_sum"]
+        prb_count += res["prb_count"]
+        incidents.extend(res["incidents"])
+        sleeping_cells.extend(res["sleeping_cells"])
+        cell_matrix.extend(res["cell_matrix"])
+
+    for p in procs:
+        p.join()
+
+    incidents.sort(key=lambda x: (x["start_ts"], x["site_id"]))
+    sleeping_cells.sort(key=lambda x: (-x["quiet_hours_count"], x["cell_id"]))
+    cell_matrix.sort(key=lambda x: x["cell_id"])
+
+    elapsed = round(time.perf_counter() - t0, 3)
+    rows_per_sec = round(raw_rows / elapsed, 1) if elapsed > 0 else 0.0
+
+    planned_count = sum(1 for i in incidents if i["classification"] == "planned")
+    unplanned_count = len(incidents) - planned_count
+
+    summary_row = {
+        "handover_ref": HANDOVER_REF,
+        "raw_rows": raw_rows,
+        "clean_rows": clean_rows,
+        "duplicate_rows": raw_rows - clean_rows,
+        "total_traffic_gb": round(total_bytes / GB_DIVISOR, 2),
+        "total_incidents": len(incidents),
+        "planned_incidents": planned_count,
+        "unplanned_incidents": unplanned_count,
+        "mean_prb_util": round(prb_sum / prb_count, 2) if prb_count else 0.0,
+        "sleeping_cells_count": len(sleeping_cells),
+        "workers": workers,
+        "elapsed_sec": elapsed,
+        "rows_per_sec": rows_per_sec,
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+
+    conn = get_connection()
+    init_db(conn)
+    save_results(conn, summary_row, incidents, sleeping_cells, cell_matrix)
+    conn.close()
+
+    log_payload = {
+        "correlation_id": correlation_id,
+        "workers": workers,
+        "elapsed_sec": elapsed,
+        "rows_per_sec": rows_per_sec,
+        "A1_clean_rows": clean_rows,
+        "A1_duplicate_rows": raw_rows - clean_rows,
+        "A2_total_traffic_gb": summary_row["total_traffic_gb"],
+        "A3_total_incidents": summary_row["total_incidents"],
+        "A3_planned": planned_count,
+        "A3_unplanned": unplanned_count,
+        "A4_mean_prb_util": summary_row["mean_prb_util"],
+        "A5_sleeping_cells": summary_row["sleeping_cells_count"],
+    }
+    print(json.dumps(log_payload, indent=2))
+    return summary_row
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="DigiPlus NOC Night Shift Handover Pipeline")
+    parser.add_argument("--workers", type=int, default=4, help="Number of site-partitioned worker processes")
+    args = parser.parse_args()
+    run_pipeline(max(1, args.workers))
+
+
+if __name__ == "__main__":
+    main()

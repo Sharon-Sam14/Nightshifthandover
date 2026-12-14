@@ -1,0 +1,8 @@
+data/*.csv
+storage/*.db
+storage/*.sqlite
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
