@@ -10,9 +10,10 @@
   - Built `src/config.py`, `src/db.py` (`summary`, `incidents`, `sleeping_cells`, `cell_matrix`), and `src/pipeline.py`.
   - Implemented `csv.DictReader` streaming, `zlib.crc32(site_id)` partitioning, `R1`–`R7`, decommissioned & sleeping-cell detection.
   - Benchmarked `--workers 1` (`86,191.6 rows/sec`, `3.231s`) vs `--workers 4` (`90,241.4 rows/sec`, `3.086s`); verified `A1`–`A5`.
-- **Phase 2 / Gate 3 (FastAPI Backend) — PENDING**:
-  - `src/api.py` serving static UI + JSON endpoints with `"handover_ref": "NOC-4779"`.
-  - API contract & endpoint tests; commit Gate 3.
+- **Phase 2 / Gate 3 (FastAPI Backend) — DONE**:
+  - Built `src/api.py` serving `/` + `/static/*` and `/api/overview`, `/api/incidents`, `/api/heatmap`, `/api/sleeping-cells`.
+  - Added middleware enforcing `"handover_ref": "NOC-4779"` on every JSON response + structured JSON request logs.
+  - Added `tests/test_api.py` (`TestClient`); `python -m pytest -q` passed (`5 passed`).
 - **Phase 3 / Gate 4 (NOC Console UI & Polish) — PENDING**:
   - `static/index.html` + `static/app.js` (Incidents Explorer, 480×576 `<canvas>` Heatmap, Sleeping-Cell Suspects, drill-down drawer).
   - End-to-end verification, update `README.md` benchmarks & scope cuts; final commit.

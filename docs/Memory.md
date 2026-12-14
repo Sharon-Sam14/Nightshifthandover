@@ -1,16 +1,17 @@
-# Memory — Phase 1 Verified State
+# Memory — Verified State
 
 - **Files**:
-  - `src/config.py`, `src/db.py`, `src/pipeline.py`, `src/inspect_data.py`
-  - `storage/noc.db` (SQLite, gitignored)
-- **SQLite Schema (`storage/noc.db`)**:
-  - `summary`: `id`, `handover_ref` (`NOC-4779`), `raw_rows`, `clean_rows`, `duplicate_rows`, `total_traffic_gb`, `total_incidents`, `planned_incidents`, `unplanned_incidents`, `mean_prb_util`, `sleeping_cells_count`, `workers`, `elapsed_sec`, `rows_per_sec`, `generated_at`.
-  - `incidents`: `id`, `site_id`, `cluster`, `vendor`, `start_ts`, `end_ts`, `duration_min`, `affected_cells` (JSON), `cell_count`, `classification`, `ticket`, `activity`.
-  - `sleeping_cells`: `cell_id`, `site_id`, `cluster`, `vendor`, `band_mhz`, `quiet_hours_count`, `day1_hourly_gb` (JSON), `day2_hourly_gb` (JSON), `day1_hourly_prb` (JSON), `day2_hourly_prb` (JSON), `day1_total_gb`, `day2_total_gb`, `evidence`.
-  - `cell_matrix`: `cell_id`, `site_id`, `cluster`, `vendor`, `band_mhz`, `status`, `decommissioned_at`, `is_sleeping`, `total_gb`, `mean_prb`, `down_intervals`, `missing_intervals`, `slots` (576-char string).
+  - `src/config.py`, `src/db.py`, `src/pipeline.py`, `src/inspect_data.py`, `src/api.py`
+  - `tests/test_api.py`, `static/index.html`, `storage/noc.db` (gitignored)
+- **SQLite Tables (`storage/noc.db`)**:
+  - `summary`: `handover_ref` (`NOC-4779`), `raw_rows`, `clean_rows`, `duplicate_rows`, `total_traffic_gb`, `total_incidents`, `planned_incidents`, `unplanned_incidents`, `mean_prb_util`, `sleeping_cells_count`, `workers`, `elapsed_sec`, `rows_per_sec`, `generated_at`.
+  - `incidents` (31), `sleeping_cells` (1), `cell_matrix` (480 × 576-char `slots`).
+- **FastAPI Endpoints (`src/api.py`, all JSON include `"handover_ref": "NOC-4779"`)**:
+  - `GET /` -> `static/index.html`
+  - `GET /api/overview` -> `A1`–`A5`, `benchmark`, `vendor_breakdown`, `data_dictionary_note`
+  - `GET /api/incidents` -> filterable (`classification`, `site_id`, `vendor`, `search`)
+  - `GET /api/heatmap` -> `480 × 576` int matrix + `cells` + `intervals`
+  - `GET /api/sleeping-cells` -> Day 1 vs Day 2 hourly GB & PRB evidence
 - **Verified Outputs (`A1`–`A5`)**:
-  - `A1`: `273,118` clean rows (`5,367` duplicates removed from `278,485` raw)
-  - `A2`: `68,561.35` GB total downlink traffic
-  - `A3`: `31` site incidents (`6` planned, `25` unplanned)
-  - `A4`: `42.08%` mean `prb_util` (`ALPHA`/`BRAVO` ×1, `CHARLIE` ×100)
-  - `A5`: `1` sleeping cell (`MH6502-1`, 4 quiet hours on Day 2)
+  - `A1`: `273,118` clean (`5,367` dupes) | `A2`: `68,561.35` GB | `A3`: `31` (`6` planned, `25` unplanned) | `A4`: `42.08%` | `A5`: `1` (`MH6502-1`)
+  - `python -m pytest -q`: `5 passed`
