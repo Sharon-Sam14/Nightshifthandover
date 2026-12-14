@@ -607,16 +607,135 @@ def apply_late_feed(late_csv_path: str, min_down_intervals: int = 3) -> dict:
     return cr_row
 
 
+def export_snapshot(snapshot_path: str = "static/snapshot.json") -> Path:
+    """
+    Export ONLY aggregated dashboard results (overview, incidents, sleeping_cells,
+    compact 480x576 cell_matrix slots — NO raw CSV rows) to `snapshot_path` (<500 KB)
+    so the FastAPI app can run on Render free tier without `storage/noc.db`.
+    """
+    conn = get_connection()
+    try:
+        summary = dict(conn.execute("SELECT * FROM summary WHERE id = 1").fetchone())
+        summary["hourly_traffic_gb"] = json.loads(summary.get("hourly_traffic_gb", "[]"))
+        cr_row = conn.execute("SELECT * FROM change_request WHERE id = 1").fetchone()
+        change_request = dict(cr_row) if cr_row else {"applied": 0}
+
+        vendor_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT vendor, COUNT(*) AS cell_count, ROUND(SUM(total_gb), 2) AS total_gb,
+                       ROUND(AVG(mean_prb), 2) AS mean_prb, SUM(is_sleeping) AS sleeping_count
+                FROM cell_matrix GROUP BY vendor ORDER BY vendor
+                """
+            ).fetchall()
+        ]
+
+        def _fetch_incidents(table: str) -> list[dict]:
+            rows = conn.execute(f"SELECT * FROM {table} ORDER BY start_ts ASC, site_id ASC").fetchall()
+            return [
+                {
+                    "incident_id": r["id"],
+                    "site_id": r["site_id"],
+                    "cluster": r["cluster"],
+                    "vendor": r["vendor"],
+                    "affected_cells": json.loads(r["affected_cells"]),
+                    "cell_count": r["cell_count"],
+                    "start_utc": r["start_ts"],
+                    "end_utc": r["end_ts"],
+                    "duration_mins": r["duration_min"],
+                    "classification": r["classification"],
+                    "ticket": r["ticket"],
+                    "activity": r["activity"],
+                }
+                for r in rows
+            ]
+
+        sleeping_rows = [
+            {
+                "cell_id": r["cell_id"],
+                "site_id": r["site_id"],
+                "cluster": r["cluster"],
+                "vendor": r["vendor"],
+                "band_mhz": r["band_mhz"],
+                "quiet_hours_count": r["quiet_hours_count"],
+                "day1_total_gb": r["day1_total_gb"],
+                "day2_total_gb": r["day2_total_gb"],
+                "day1_hourly_gb": json.loads(r["day1_hourly_gb"]),
+                "day2_hourly_gb": json.loads(r["day2_hourly_gb"]),
+                "day1_hourly_prb": json.loads(r["day1_hourly_prb"]),
+                "day2_hourly_prb": json.loads(r["day2_hourly_prb"]),
+                "evidence": r["evidence"],
+            }
+            for r in conn.execute(
+                "SELECT * FROM sleeping_cells ORDER BY quiet_hours_count DESC, cell_id ASC"
+            ).fetchall()
+        ]
+
+        cell_rows = [
+            {
+                "cell_id": r["cell_id"],
+                "site_id": r["site_id"],
+                "cluster": r["cluster"],
+                "vendor": r["vendor"],
+                "band_mhz": r["band_mhz"],
+                "status": r["status"],
+                "decommissioned_at": r["decommissioned_at"],
+                "is_sleeping": bool(r["is_sleeping"]),
+                "total_gb": r["total_gb"],
+                "mean_prb": r["mean_prb"],
+                "down_intervals": r["down_intervals"],
+                "missing_intervals": r["missing_intervals"],
+                "slots": r["slots"],
+            }
+            for r in conn.execute(
+                """
+                SELECT cell_id, site_id, cluster, vendor, band_mhz, status,
+                       decommissioned_at, is_sleeping, total_gb, mean_prb,
+                       down_intervals, missing_intervals, slots
+                FROM cell_matrix ORDER BY cell_id ASC
+                """
+            ).fetchall()
+        ]
+        incidents_before = _fetch_incidents("incidents")
+        incidents_after = _fetch_incidents("incidents_after")
+    finally:
+        conn.close()
+
+    payload = {
+        "handover_ref": HANDOVER_REF,
+        "overview": {
+            "summary": summary,
+            "change_request": change_request,
+            "vendor_breakdown": vendor_rows,
+        },
+        "incidents_before": incidents_before,
+        "incidents_after": incidents_after,
+        "sleeping_cells": sleeping_rows,
+        "cell_matrix": cell_rows,
+    }
+
+    out = Path(snapshot_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    size_kb = round(out.stat().st_size / 1024, 1)
+    print(json.dumps({"snapshot_path": str(out), "size_kb": size_kb}))
+    return out
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="DigiPlus NOC Night Shift Handover Pipeline")
     parser.add_argument("--workers", type=int, default=4, help="Number of site-partitioned worker processes")
     parser.add_argument("--apply-late", type=str, default=None, help="Path to late CSV feed for incremental Change Request")
     parser.add_argument("--min-down", type=int, default=3, help="Min consecutive down intervals for --apply-late (default 3)")
+    parser.add_argument("--export-snapshot", type=str, default=None, help="Export aggregated JSON snapshot (e.g. static/snapshot.json)")
     args = parser.parse_args()
     if args.apply_late:
         apply_late_feed(args.apply_late, min_down_intervals=max(1, args.min_down))
-    else:
+    elif not args.export_snapshot:
         run_pipeline(max(1, args.workers))
+    if args.export_snapshot:
+        export_snapshot(args.export_snapshot)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,10 @@
 """API contract and endpoint tests for DigiPlus NOC Handover."""
 
+from pathlib import Path
+
 from fastapi.testclient import TestClient
 
+import src.api as api_mod
 from src.api import app
 
 client = TestClient(app)
@@ -85,3 +88,17 @@ def test_sleeping_cells_contract():
     assert sc["cell_id"] == "MH6502-1"
     assert len(sc["day1_hourly_gb"]) == 24
     assert len(sc["day2_hourly_gb"]) == 24
+
+
+def test_snapshot_fallback_when_db_missing(monkeypatch):
+    monkeypatch.setattr(api_mod, "DB_PATH", Path("storage/nonexistent_cloud.db"))
+    for path in (
+        "/api/overview",
+        "/api/incidents",
+        "/api/incidents?mode=after&classification=planned",
+        "/api/heatmap",
+        "/api/sleeping-cells",
+    ):
+        resp = client.get(path)
+        assert resp.status_code == 200
+        assert resp.json()["handover_ref"] == "NOC-4779"

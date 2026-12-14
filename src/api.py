@@ -11,13 +11,23 @@ from fastapi import FastAPI, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from src.config import HANDOVER_REF, INTERVAL_SECONDS, START_UTC, TOTAL_SLOTS
+from src.config import DB_PATH, HANDOVER_REF, INTERVAL_SECONDS, START_UTC, TOTAL_SLOTS
 from src.db import get_connection
 
 app = FastAPI(title="DigiPlus NOC Night Shift Handover", version="1.0.0")
 
 STATIC_DIR = Path("static")
+SNAPSHOT_PATH = STATIC_DIR / "snapshot.json"
+_SNAPSHOT_CACHE: dict | None = None
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+def _get_snapshot() -> dict | None:
+    """Load aggregated static/snapshot.json when storage/noc.db is absent (cloud deploy)."""
+    global _SNAPSHOT_CACHE
+    if _SNAPSHOT_CACHE is None and SNAPSHOT_PATH.exists():
+        _SNAPSHOT_CACHE = json.loads(SNAPSHOT_PATH.read_text(encoding="utf-8"))
+    return _SNAPSHOT_CACHE
 
 # Compact integer encoding for the 480x576 <canvas> heatmap
 SLOT_CODE_MAP = {
@@ -86,6 +96,30 @@ def serve_index() -> FileResponse:
 @app.get("/api/overview")
 def get_overview() -> JSONResponse:
     """Return A1-A5 handover metrics, worker benchmarks, vendor breakdown, and dictionary note."""
+    if not DB_PATH.exists():
+        snap = _get_snapshot()
+        if snap is not None:
+            ov = snap["overview"]
+            summary = ov["summary"]
+            return JSONResponse(
+                {
+                    "handover_ref": HANDOVER_REF,
+                    "summary": summary,
+                    "change_request": ov["change_request"],
+                    "benchmark": {
+                        "workers_1_rows_per_sec": 77876.1,
+                        "workers_4_rows_per_sec": 87026.6,
+                        "active_run_workers": summary["workers"],
+                        "active_run_rows_per_sec": summary["rows_per_sec"],
+                    },
+                    "vendor_breakdown": ov["vendor_breakdown"],
+                    "data_dictionary_note": (
+                        "Dictionary claimed ALPHA & CHARLIE send prb_util in 0-100% and BRAVO in 0-1; "
+                        "actual data shows ALPHA & BRAVO send 0-100% while CHARLIE sends 0-1 ratio."
+                    ),
+                }
+            )
+
     conn = get_connection()
     try:
         summary = dict(conn.execute("SELECT * FROM summary WHERE id = 1").fetchone())
@@ -137,6 +171,36 @@ def get_incidents(
     mode: str = Query(default="before", description="before (baseline) or after (post-change request)"),
 ) -> JSONResponse:
     """Return filterable site-level outage incidents (Rules R4-R6)."""
+    if not DB_PATH.exists():
+        snap = _get_snapshot()
+        if snap is not None:
+            items = snap["incidents_after"] if mode.lower() == "after" else snap["incidents_before"]
+            if classification:
+                items = [i for i in items if i["classification"].lower() == classification.lower()]
+            if site_id:
+                items = [i for i in items if i["site_id"].upper() == site_id.upper()]
+            if vendor:
+                items = [i for i in items if i["vendor"].upper() == vendor.upper()]
+            if search:
+                q = search.strip().lower()
+                items = [
+                    i
+                    for i in items
+                    if q in i["site_id"].lower()
+                    or q in i["cluster"].lower()
+                    or q in (i["ticket"] or "").lower()
+                    or q in (i["activity"] or "").lower()
+                    or any(q in c.lower() for c in i["affected_cells"])
+                ]
+            return JSONResponse(
+                {
+                    "handover_ref": HANDOVER_REF,
+                    "mode": "after" if mode.lower() == "after" else "before",
+                    "count": len(items),
+                    "incidents": items,
+                }
+            )
+
     table_name = "incidents_after" if mode.lower() == "after" else "incidents"
     clauses = []
     params: list[str] = []
@@ -198,6 +262,39 @@ def get_incidents(
 @app.get("/api/heatmap")
 def get_heatmap() -> JSONResponse:
     """Return compact 480x576 cell-time matrix and metadata for <canvas> rendering."""
+    if not DB_PATH.exists():
+        snap = _get_snapshot()
+        if snap is not None:
+            intervals = [
+                (START_UTC + timedelta(seconds=i * INTERVAL_SECONDS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                for i in range(TOTAL_SLOTS)
+            ]
+            cells = []
+            matrix = []
+            for r in snap["cell_matrix"]:
+                cells.append({k: v for k, v in r.items() if k != "slots"})
+                matrix.append([SLOT_CODE_MAP.get(ch, 4) for ch in r["slots"]])
+            return JSONResponse(
+                {
+                    "handover_ref": HANDOVER_REF,
+                    "rows": len(cells),
+                    "cols": TOTAL_SLOTS,
+                    "start_utc": intervals[0],
+                    "interval_sec": INTERVAL_SECONDS,
+                    "intervals": intervals,
+                    "legend": {
+                        "0": "Healthy",
+                        "1": "Down (Unplanned)",
+                        "2": "Planned Maintenance",
+                        "3": "Sleeping Suspect",
+                        "4": "Missing",
+                        "5": "Decommissioned",
+                    },
+                    "cells": cells,
+                    "matrix": matrix,
+                }
+            )
+
     conn = get_connection()
     try:
         rows = conn.execute(
@@ -263,6 +360,18 @@ def get_heatmap() -> JSONResponse:
 @app.get("/api/sleeping-cells")
 def get_sleeping_cells() -> JSONResponse:
     """Return suspected Day 2 sleeping cells with Day 1 vs Day 2 hourly evidence."""
+    if not DB_PATH.exists():
+        snap = _get_snapshot()
+        if snap is not None:
+            items = snap["sleeping_cells"]
+            return JSONResponse(
+                {
+                    "handover_ref": HANDOVER_REF,
+                    "count": len(items),
+                    "sleeping_cells": items,
+                }
+            )
+
     conn = get_connection()
     try:
         rows = conn.execute(
