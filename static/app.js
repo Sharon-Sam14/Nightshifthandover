@@ -1,4 +1,4 @@
-// DigiPlus NOC Night Shift Handover Console (NOC-4779)
+// DigiPlus NOC Night Shift Handover Console (NOC-4779) — Multi-Tab Dashboard
 
 const STATE_COLORS = [
   '#10b981', // 0: Healthy
@@ -18,7 +18,10 @@ const STATE_LABELS = [
   'Decommissioned',
 ];
 
+const VALID_TABS = new Set(['overview', 'map', 'incidents', 'sleeping', 'answers']);
+
 const state = {
+  activeTab: 'overview',
   activeView: 'towers', // 'towers' | 'timeline' | 'heatmap'
   overview: null,
   heatmap: null,
@@ -51,56 +54,144 @@ function formatNum(n, decimals = 0) {
   });
 }
 
-// 1. Overview & KPI Bento Strip
+// Sidebar Tab Switching + URL Hash Sync + Canvas Redraw Guard
+function switchTab(tabName, updateHash = true) {
+  if (!VALID_TABS.has(tabName)) tabName = 'overview';
+  state.activeTab = tabName;
+
+  document.querySelectorAll('.tab-panel').forEach((el) => {
+    el.classList.toggle('hidden', el.id !== `tab-${tabName}`);
+  });
+
+  document.querySelectorAll('.nav-tab').forEach((btn) => {
+    const active = btn.dataset.tab === tabName;
+    btn.className = active
+      ? 'nav-tab w-full flex items-center justify-between px-3 py-2.5 rounded-lg font-medium bg-sky-500/15 text-sky-300 border border-sky-500/30'
+      : 'nav-tab w-full flex items-center justify-between px-3 py-2.5 rounded-lg font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent';
+  });
+
+  if (updateHash && window.location.hash !== `#${tabName}`) {
+    history.replaceState(null, '', `#${tabName}`);
+  }
+
+  // Close mobile sidebar after selection
+  document.getElementById('sidebar').classList.add('-translate-x-full');
+  document.getElementById('sidebar-backdrop').classList.add('hidden');
+
+  // Trigger canvas resize/redraw when Network Map becomes visible
+  if (tabName === 'map' && state.heatmap) {
+    requestAnimationFrame(() => applyAllExplorerFilters());
+  }
+}
+
+window.jumpToTowerOnMap = function (siteId) {
+  switchTab('map');
+  document.getElementById('hm-search').value = siteId;
+  applyAllExplorerFilters();
+  openTowerDrawer(siteId);
+};
+
+// 1. Overview & Answers Table
 function renderOverview(data) {
   state.overview = data;
   const s = data.summary;
   const b = data.benchmark;
+  const cr = data.change_request;
 
-  document.getElementById('handover-badge').lastChild.textContent = `handover_ref: ${data.handover_ref}`;
-  document.getElementById('speed-pill').querySelector('span').textContent =
-    `1w: ${formatNum(b.workers_1_rows_per_sec, 1)} r/s · 4w: ${formatNum(b.workers_4_rows_per_sec, 1)} r/s`;
+  document.getElementById('sidebar-ref').textContent = `handover_ref: ${data.handover_ref}`;
+  document.getElementById('pill-incidents').textContent = cr && cr.applied
+    ? `${s.unplanned_incidents}→${cr.after_unplanned_incidents}`
+    : `${s.unplanned_incidents}`;
+  document.getElementById('pill-sleeping').textContent = `${s.sleeping_cells_count}`;
 
   document.getElementById('kpi-a1').textContent = formatNum(s.clean_rows);
   document.getElementById('kpi-a1-sub').textContent = `${formatNum(s.duplicate_rows)} dupes removed`;
   document.getElementById('kpi-a2').textContent = `${formatNum(s.total_traffic_gb, 2)} GB`;
-  const cr = data.change_request;
-  if (cr && cr.applied) {
-    document.getElementById('kpi-a2-sub').textContent = `After CR (A6): ${formatNum(cr.after_traffic_gb, 2)} GB`;
-    document.getElementById('kpi-a3-sub').textContent = `${s.total_incidents} total · After CR (A7): ${cr.after_unplanned_incidents} unpl`;
-  } else {
-    document.getElementById('kpi-a3-sub').textContent = `${s.total_incidents} total (${s.planned_incidents} planned)`;
-  }
-  document.getElementById('kpi-a3').textContent = formatNum(s.unplanned_incidents);
+  document.getElementById('kpi-a3').textContent = `${formatNum(s.unplanned_incidents)} unpl`;
   document.getElementById('kpi-a4').textContent = `${formatNum(s.mean_prb_util, 2)}%`;
   document.getElementById('kpi-a5').textContent = formatNum(s.sleeping_cells_count);
 
-  const crLines = cr && cr.applied
-    ? [
-        ``,
-        `--- Change Request (After kpi_late.csv + min_down=3) ---`,
-        `Late Rows: ${cr.late_rows_applied} applied / ${cr.late_rows_processed} processed`,
-        `A6 (Traffic After CR): ${cr.after_traffic_gb.toFixed(2)} GB`,
-        `A7 (Unplanned After CR): ${cr.after_unplanned_incidents} (${cr.after_total_incidents} total | ${cr.after_planned_incidents} planned)`,
-      ]
-    : [];
+  if (cr && cr.applied) {
+    document.getElementById('kpi-a2-sub').textContent = `After CR (A6): ${formatNum(cr.after_traffic_gb, 2)} GB`;
+    document.getElementById('kpi-a3-sub').textContent = `After CR (A7): ${cr.after_unplanned_incidents} unpl (${cr.after_total_incidents} total)`;
+    document.getElementById('cr-summary-line').textContent =
+      `Change Request applied: ${cr.late_rows_applied}/${cr.late_rows_processed} late rows, min_down=${cr.min_down_intervals} -> A6=${cr.after_traffic_gb.toFixed(2)} GB, A7=${cr.after_unplanned_incidents}`;
+  } else {
+    document.getElementById('kpi-a2-sub').textContent = '1 GB = 1,000,000,000 B';
+    document.getElementById('kpi-a3-sub').textContent = `${s.total_incidents} total (${s.planned_incidents} planned)`;
+  }
 
-  const answersText = [
-    `handover_ref: ${data.handover_ref}`,
-    `A1 (Clean KPI Rows): ${s.clean_rows} (duplicates removed: ${s.duplicate_rows})`,
-    `A2 (Total Downlink Traffic): ${s.total_traffic_gb.toFixed(2)} GB`,
-    `A3 (Site Incidents): ${s.total_incidents} total | ${s.unplanned_incidents} unplanned | ${s.planned_incidents} planned`,
-    `A4 (Mean PRB Util): ${s.mean_prb_util.toFixed(2)}%`,
-    `A5 (Sleeping Cells): ${s.sleeping_cells_count} (${state.sleeping.map((c) => c.cell_id).join(', ') || 'MH6502-1'})`,
-    ...crLines,
-    ``,
-    `Data Dictionary Discrepancy:`,
-    data.data_dictionary_note,
-    ``,
-    `Pipeline Benchmark: 1w = ${b.workers_1_rows_per_sec} rows/s | 4w = ${b.workers_4_rows_per_sec} rows/s`,
-  ].join('\n');
-  document.getElementById('answers-text').textContent = answersText;
+  document.getElementById('dict-note').textContent = data.data_dictionary_note;
+  document.getElementById('vendor-breakdown').innerHTML = data.vendor_breakdown
+    .map(
+      (v) => `
+      <div class="p-2.5 rounded-lg bg-[#090d16] border border-[#1e293b]">
+        <div class="text-slate-400 text-[10px]">${v.vendor} (${v.cell_count} cells)</div>
+        <div class="text-white font-semibold mt-0.5">${v.mean_prb.toFixed(2)}% PRB</div>
+        <div class="text-emerald-400 text-[11px]">${formatNum(v.total_gb, 1)} GB</div>
+      </div>`
+    )
+    .join('');
+
+  document.getElementById('bench-1w').textContent = `${formatNum(b.workers_1_rows_per_sec, 1)} r/s`;
+  document.getElementById('bench-4w').textContent = `${formatNum(b.workers_4_rows_per_sec, 1)} r/s`;
+
+  renderAnswersTable(data);
 }
+
+function renderAnswersTable(data) {
+  const s = data.summary;
+  const cr = data.change_request;
+  const sleepingNames = state.sleeping.map((c) => c.cell_id).join(', ') || 'MH6502-1';
+
+  const rows = [
+    { key: 'A1', desc: 'Clean deduplicated KPI rows (after R1 max ingest_seq)', val: String(s.clean_rows) },
+    { key: 'A2', desc: 'Total downlink traffic carried before CR (GB, 2 decimals)', val: s.total_traffic_gb.toFixed(2) },
+    { key: 'A3', desc: 'Unplanned site outage incidents before CR (min_down = 2)', val: String(s.unplanned_incidents) },
+    { key: 'A4', desc: 'Normalized mean PRB utilization (CHARLIE ×100, %)', val: s.mean_prb_util.toFixed(2) },
+    { key: 'A5', desc: 'Day 2 sleeping cell suspect(s)', val: sleepingNames },
+    { key: 'A6', desc: 'Total downlink traffic after Change Request (kpi_late.csv, GB)', val: cr && cr.applied ? cr.after_traffic_gb.toFixed(2) : 'Pending CR' },
+    { key: 'A7', desc: 'Unplanned site incidents after Change Request (min_down = 3)', val: cr && cr.applied ? String(cr.after_unplanned_incidents) : 'Pending CR' },
+  ];
+
+  const tbody = document.getElementById('answers-tbody');
+  tbody.innerHTML = rows
+    .map(
+      (r) => `
+      <tr class="hover:bg-slate-800/30">
+        <td class="py-3 px-4 font-mono font-bold text-sky-300">${r.key}</td>
+        <td class="py-3 px-4 text-slate-300">${r.desc}</td>
+        <td class="py-3 px-4 font-mono font-bold text-white tabular-nums">${r.val}</td>
+        <td class="py-3 px-4 text-right">
+          <button onclick="copySingleAnswer('${r.val}', this)" class="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-mono text-[11px] transition">
+            Copy
+          </button>
+        </td>
+      </tr>`
+    )
+    .join('');
+
+  document.getElementById('copy-all-answers-btn').onclick = async () => {
+    const text = rows.map((r) => `${r.key}: ${r.val}`).join('\n');
+    await navigator.clipboard.writeText(text);
+    const btn = document.getElementById('copy-all-answers-btn');
+    btn.querySelector('span').textContent = 'Copied A1–A7!';
+    setTimeout(() => {
+      btn.querySelector('span').textContent = 'Copy All (A1–A7)';
+    }, 2000);
+  };
+}
+
+window.copySingleAnswer = async function (val, btn) {
+  await navigator.clipboard.writeText(val);
+  const orig = btn.textContent;
+  btn.textContent = 'Copied!';
+  btn.classList.add('text-emerald-300');
+  setTimeout(() => {
+    btn.textContent = orig;
+    btn.classList.remove('text-emerald-300');
+  }, 1500);
+};
 
 // 2. Build Tower Groupings (160 Towers x 3 Sectors)
 function buildTowers() {
@@ -129,10 +220,9 @@ function buildTowers() {
     t.hasPlanned = t.indices.some((idx) => hm.matrix[idx].includes(2));
     t.totalGb = t.cells.reduce((acc, c) => acc + c.total_gb, 0);
 
-    // Build 48 hourly summary buckets for compact bar across bottom of Tower Card
     t.hourlyState = [];
     for (let h = 0; h < 48; h++) {
-      let worst = 0; // priority: 1(D) > 3(S) > 2(P) > 5(X) > 4(M) > 0(H)
+      let worst = 0;
       for (const idx of t.indices) {
         const row = hm.matrix[idx];
         for (let s = h * 12; s < (h + 1) * 12; s++) {
@@ -209,7 +299,7 @@ function renderTowers() {
           const code = cellPrimaryState(c, t.indices[i]);
           const sector = c.cell_id.split('-').pop();
           const col = STATE_COLORS[code];
-          return `<span class="px-1.5 py-0.5 rounded text-[10px] font-mono font-medium" style="background:${col}22;color:${col};border:1px solid ${col}44" title="${c.cell_id}: ${STATE_LABELS[code]}">-${sector} ${STATE_LABELS[code].split(' ')[0]}</span>`;
+          return `<span class="px-1.5 py-0.5 rounded text-[10px] font-mono font-medium" style="background:${col}22;color:${col};border:1px solid ${col}44">-${sector} ${STATE_LABELS[code].split(' ')[0]}</span>`;
         })
         .join('');
 
@@ -227,7 +317,7 @@ function renderTowers() {
             <div class="text-right font-mono tabular-nums text-[11px] text-emerald-400">${t.totalGb.toFixed(1)} GB</div>
           </div>
           <div class="flex flex-wrap gap-1">${pills}</div>
-          <div class="w-full flex rounded overflow-hidden bg-slate-900" title="48h timeline (Day 1 | Day 2)">${barHtml}</div>
+          <div class="w-full flex rounded overflow-hidden bg-slate-900">${barHtml}</div>
         </button>
       `;
     })
@@ -248,7 +338,6 @@ window.openTowerDrawer = function (siteId) {
       const code = cellPrimaryState(c, idx);
       const col = STATE_COLORS[code];
 
-      // 48h timeline strip (96 half-hour blocks for crisp display)
       const blocks = [];
       for (let b = 0; b < 96; b++) {
         let blockCode = 0;
@@ -306,13 +395,13 @@ window.openTowerDrawer = function (siteId) {
   drawer.classList.add('flex');
 };
 
-// 3. Tab 2: 48-Hour Network Timeline & Traffic Chart
+// 3. 48-Hour Network Timeline & Traffic Chart
 function drawTimeline() {
   if (!state.overview || !state.allIncidents) return;
   const canvas = document.getElementById('timeline-canvas');
-  const parentW = canvas.parentElement.clientWidth || 1100;
-  const width = Math.max(800, parentW);
-  const height = 420;
+  const parentW = canvas.parentElement.clientWidth || 1000;
+  const width = Math.max(760, parentW);
+  const height = 440;
   canvas.width = width;
   canvas.height = height;
 
@@ -324,15 +413,13 @@ function drawTimeline() {
   const padR = 16;
   const plotW = width - padL - padR;
   const trafficTop = 18;
-  const trafficH = 165;
-  const laneTop = 210;
-  const laneH = 190;
+  const trafficH = 175;
+  const laneTop = 220;
+  const laneH = 200;
 
-  // Hourly traffic curve (48 hours)
   const hourly = state.overview.summary.hourly_traffic_gb || [];
   const maxGb = Math.max(100, ...hourly);
 
-  // Grid lines
   ctx.strokeStyle = '#1e293b';
   ctx.lineWidth = 1;
   ctx.font = '10px JetBrains Mono, monospace';
@@ -343,12 +430,10 @@ function drawTimeline() {
     ctx.moveTo(padL, y);
     ctx.lineTo(width - padR, y);
     ctx.stroke();
-    const val = Math.round(maxGb * (1 - i / 4));
-    ctx.fillText(`${val}G`, 6, y + 3);
+    ctx.fillText(`${Math.round(maxGb * (1 - i / 4))}G`, 6, y + 3);
   }
 
   if (hourly.length === 48) {
-    // Area fill
     ctx.beginPath();
     hourly.forEach((gb, h) => {
       const x = padL + ((h + 0.5) / 48) * plotW;
@@ -365,7 +450,6 @@ function drawTimeline() {
     ctx.fillStyle = grad;
     ctx.fill();
 
-    // Line stroke
     ctx.beginPath();
     hourly.forEach((gb, h) => {
       const x = padL + ((h + 0.5) / 48) * plotW;
@@ -378,7 +462,6 @@ function drawTimeline() {
     ctx.stroke();
   }
 
-  // Swimlanes for 31 incidents
   const t0 = Date.parse('2026-12-07T00:00:00Z');
   const totalMs = 48 * 3600 * 1000;
   const vendor = document.getElementById('hm-vendor').value;
@@ -408,7 +491,6 @@ function drawTimeline() {
     state.timelineBars.push({ x: x1, y, w, h: Math.max(3, rowH - 2), inc });
   });
 
-  // Day 1 / Day 2 Divider
   const day2X = padL + plotW / 2;
   ctx.strokeStyle = 'rgba(255,255,255,0.45)';
   ctx.setLineDash([4, 3]);
@@ -426,7 +508,7 @@ function setupTimelineEvents() {
   const tooltip = document.getElementById('hm-tooltip');
 
   canvas.addEventListener('mousemove', (e) => {
-    if (state.activeView !== 'timeline') return;
+    if (state.activeTab !== 'map' || state.activeView !== 'timeline') return;
     const rect = canvas.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
@@ -455,7 +537,7 @@ function setupTimelineEvents() {
   canvas.addEventListener('mouseleave', () => tooltip.classList.add('hidden'));
 }
 
-// 4. Tab 3: Interactive 480x576 Canvas Heatmap
+// 4. Full 480x576 Heatmap
 function applyAllExplorerFilters() {
   if (!state.heatmap) return;
   const vendor = document.getElementById('hm-vendor').value;
@@ -478,10 +560,10 @@ function applyAllExplorerFilters() {
   state.filteredIndices = indices;
 
   renderTowers();
-  if (state.activeView === 'heatmap') {
+  if (state.activeTab === 'map' && state.activeView === 'heatmap') {
     document.getElementById('explorer-count').textContent = `${indices.length} / ${cells.length} cells`;
     drawHeatmap();
-  } else if (state.activeView === 'timeline') {
+  } else if (state.activeTab === 'map' && state.activeView === 'timeline') {
     drawTimeline();
   }
 }
@@ -491,7 +573,7 @@ function drawHeatmap() {
   if (!hm) return;
   const canvas = document.getElementById('heatmap-canvas');
   const scrollBox = document.getElementById('view-heatmap');
-  const baseWidth = Math.max(960, scrollBox.clientWidth || 1152);
+  const baseWidth = Math.max(900, scrollBox.clientWidth || 1100);
   const width = Math.floor(baseWidth * state.zoom);
   const rowH = state.filteredIndices.length <= 60 ? 6 : 2;
   const height = Math.max(120, state.filteredIndices.length * rowH);
@@ -642,8 +724,8 @@ function setupHeatmapEvents() {
   });
 
   window.addEventListener('resize', () => {
-    if (state.activeView === 'heatmap') drawHeatmap();
-    if (state.activeView === 'timeline') drawTimeline();
+    if (state.activeTab === 'map' && state.activeView === 'heatmap') drawHeatmap();
+    if (state.activeTab === 'map' && state.activeView === 'timeline') drawTimeline();
   });
 }
 
@@ -651,29 +733,51 @@ function setupHeatmapEvents() {
 async function loadIncidents() {
   const params = new URLSearchParams();
   params.set('mode', state.incMode);
-  if (state.incTab !== 'all') params.set('classification', state.incTab);
   if (state.incSearch.trim()) params.set('search', state.incSearch.trim());
 
   const data = await fetchJSON(`/api/incidents?${params.toString()}`);
-  state.incidents = data.incidents;
-  document.getElementById('inc-count').textContent = `(${data.count})`;
+  const allForMode = data.incidents || [];
+
+  const unplannedCount = allForMode.filter((i) => String(i.classification).toLowerCase() === 'unplanned').length;
+  const plannedCount = allForMode.filter((i) => String(i.classification).toLowerCase() === 'planned').length;
+  const totalCount = allForMode.length;
+
+  // Update live counts directly on filter pills
+  document.querySelectorAll('.inc-tab').forEach((btn) => {
+    const t = btn.dataset.incTab;
+    if (t === 'unplanned') btn.textContent = `Unplanned (${unplannedCount})`;
+    else if (t === 'planned') btn.textContent = `Planned (${plannedCount})`;
+    else if (t === 'all') btn.textContent = `All (${totalCount})`;
+  });
+
+  const filtered =
+    state.incTab === 'all'
+      ? allForMode
+      : allForMode.filter((i) => String(i.classification).toLowerCase() === state.incTab);
+
+  state.incidents = filtered;
+  document.getElementById('inc-count').textContent = `(${filtered.length})`;
 
   const tbody = document.getElementById('incidents-tbody');
-  if (!data.incidents.length) {
+  if (!filtered.length) {
     tbody.innerHTML = `<tr><td colspan="6" class="py-8 text-center text-slate-500">No incidents match current filter.</td></tr>`;
     return;
   }
 
-  tbody.innerHTML = data.incidents
+  tbody.innerHTML = filtered
     .map((inc) => {
-      const badge =
-        inc.classification === 'planned'
-          ? '<span class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-sky-500/15 text-sky-300 border border-sky-500/30">Planned</span>'
-          : '<span class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-rose-500/15 text-rose-300 border border-rose-500/30">Unplanned</span>';
+      const isPlanned = String(inc.classification).toLowerCase() === 'planned';
+      const badge = isPlanned
+        ? '<span class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-sky-500/15 text-sky-300 border border-sky-500/30">Planned</span>'
+        : '<span class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-rose-500/15 text-rose-300 border border-rose-500/30">Unplanned</span>';
 
       const cellsHtml = inc.affected_cells
         .map((c) => `<span class="inline-block px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-[10px]">${c}</span>`)
         .join(' ');
+
+      const ticketHtml = inc.ticket
+        ? `<span class="px-1.5 py-0.5 rounded bg-sky-500/10 border border-sky-500/30 text-sky-300">${inc.ticket}</span>`
+        : '<span class="text-slate-500">—</span>';
 
       return `
         <tr class="hover:bg-slate-800/40 cursor-pointer transition" onclick="openTowerDrawer('${inc.site_id}')">
@@ -684,18 +788,17 @@ async function loadIncidents() {
           <td class="py-2.5 px-3">${badge}</td>
           <td class="py-2.5 px-3 space-x-1 space-y-1">${cellsHtml}</td>
           <td class="py-2.5 px-3 font-mono tabular-nums text-[11px] text-slate-300">
-            <div>${inc.start_utc.slice(5, 16).replace('T', ' ')}Z</div>
-            <div class="text-slate-500">→ ${inc.end_utc.slice(5, 16).replace('T', ' ')}Z</div>
+            <div>${inc.start_utc.slice(5, 16).replace('T', ' ')}Z → ${inc.end_utc.slice(5, 16).replace('T', ' ')}Z</div>
           </td>
           <td class="py-2.5 px-3 text-right font-mono tabular-nums text-slate-200">${inc.duration_mins}m</td>
-          <td class="py-2.5 px-3 font-mono text-[11px] text-sky-300">${inc.ticket || '—'}</td>
+          <td class="py-2.5 px-3 font-mono text-[11px]">${ticketHtml}</td>
         </tr>
       `;
     })
     .join('');
 }
 
-// 6. Sleeping-Cell Suspects & Day 1 vs Day 2 Mini-Bar Chart
+// 6. Sleeping-Cell Suspects
 function renderSleepingCells(data) {
   state.sleeping = data.sleeping_cells;
   const container = document.getElementById('sleeping-container');
@@ -710,55 +813,56 @@ function renderSleepingCells(data) {
       const bars = sc.day1_hourly_gb
         .map((d1, h) => {
           const d2 = sc.day2_hourly_gb[h];
-          const h1 = Math.max(2, Math.round((d1 / maxGb) * 48));
-          const h2 = Math.max(2, Math.round((d2 / maxGb) * 48));
+          const h1 = Math.max(2, Math.round((d1 / maxGb) * 64));
+          const h2 = Math.max(2, Math.round((d2 / maxGb) * 64));
           const isQuiet = d1 >= 0.05 && d2 < 0.005;
           return `
             <div class="flex-1 flex flex-col items-center gap-0.5" title="Hour ${String(h).padStart(2, '0')}:00 UTC | Day1: ${d1.toFixed(2)} GB (PRB ${sc.day1_hourly_prb[h]}%) | Day2: ${d2.toFixed(2)} GB (PRB ${sc.day2_hourly_prb[h]}%)">
-              <div class="w-full flex items-end justify-center gap-[1px] h-12">
+              <div class="w-full flex items-end justify-center gap-[1px] h-16">
                 <div class="w-1/2 rounded-t-sm bg-emerald-500/80" style="height:${h1}px"></div>
                 <div class="w-1/2 rounded-t-sm ${isQuiet ? 'bg-amber-400' : 'bg-sky-400/80'}" style="height:${h2}px"></div>
               </div>
+              <span class="text-[9px] font-mono text-slate-500">${String(h).padStart(2, '0')}</span>
             </div>
           `;
         })
         .join('');
 
       return `
-        <div class="rounded-xl bg-[#090d16] border border-amber-500/30 p-4 space-y-3">
-          <div class="flex items-start justify-between gap-3">
+        <div class="rounded-xl bg-[#111827] border border-amber-500/30 p-5 space-y-4">
+          <div class="flex flex-wrap items-start justify-between gap-3">
             <div>
               <div class="flex items-center gap-2">
-                <span class="font-mono font-bold text-sm text-white">${sc.cell_id}</span>
+                <span class="font-mono font-bold text-base text-white">${sc.cell_id}</span>
                 <span class="px-2 py-0.5 rounded-full text-[11px] font-mono bg-amber-500/15 text-amber-300">${sc.quiet_hours_count}h silent on Day 2</span>
               </div>
               <div class="text-xs text-slate-400 mt-0.5">${sc.site_id} · ${sc.vendor} · ${sc.cluster} · ${sc.band_mhz} MHz</div>
             </div>
-            <button onclick="openTowerDrawer('${sc.site_id}')" class="px-2.5 py-1 rounded-lg text-[11px] bg-slate-800 hover:bg-slate-700 text-slate-200 font-mono">
-              Inspect Tower
+            <button onclick="jumpToTowerOnMap('${sc.site_id}')" class="px-3 py-1.5 rounded-lg text-xs bg-sky-500 hover:bg-sky-400 text-slate-950 font-medium transition">
+              Inspect Tower on Map
             </button>
           </div>
 
-          <div class="grid grid-cols-2 gap-2 text-xs font-mono tabular-nums">
-            <div class="p-2.5 rounded-lg bg-[#111827] border border-[#1e293b]">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs font-mono tabular-nums">
+            <div class="p-3 rounded-lg bg-[#090d16] border border-[#1e293b]">
               <div class="text-slate-400 text-[11px]">Day 1 Total Traffic</div>
-              <div class="text-emerald-400 font-bold text-sm mt-0.5">${sc.day1_total_gb.toFixed(2)} GB</div>
+              <div class="text-emerald-400 font-bold text-lg mt-0.5">${sc.day1_total_gb.toFixed(2)} GB</div>
             </div>
-            <div class="p-2.5 rounded-lg bg-[#111827] border border-[#1e293b]">
+            <div class="p-3 rounded-lg bg-[#090d16] border border-[#1e293b]">
               <div class="text-slate-400 text-[11px]">Day 2 Total Traffic</div>
-              <div class="text-amber-400 font-bold text-sm mt-0.5">${sc.day2_total_gb.toFixed(2)} GB</div>
+              <div class="text-amber-400 font-bold text-lg mt-0.5">${sc.day2_total_gb.toFixed(2)} GB</div>
             </div>
           </div>
 
           <div>
-            <div class="flex items-center justify-between text-[11px] text-slate-400 mb-1.5">
+            <div class="flex items-center justify-between text-xs text-slate-400 mb-2">
               <span>24h Hourly Comparison (00–23 UTC)</span>
-              <span class="flex items-center gap-2">
-                <span class="inline-flex items-center gap-1"><span class="w-2 h-2 bg-emerald-500 inline-block rounded-sm"></span>Day 1</span>
-                <span class="inline-flex items-center gap-1"><span class="w-2 h-2 bg-amber-400 inline-block rounded-sm"></span>Day 2 (Silent)</span>
+              <span class="flex items-center gap-3">
+                <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 bg-emerald-500 inline-block rounded-sm"></span>Day 1</span>
+                <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 bg-amber-400 inline-block rounded-sm"></span>Day 2 (Silent)</span>
               </span>
             </div>
-            <div class="flex items-end gap-[2px] p-2 rounded-lg bg-[#111827] border border-[#1e293b]">
+            <div class="flex items-end gap-[3px] p-3 rounded-lg bg-[#090d16] border border-[#1e293b]">
               ${bars}
             </div>
           </div>
@@ -770,8 +874,32 @@ function renderSleepingCells(data) {
     .join('');
 }
 
-// 7. View Tabs, Drawer & Modal Wiring
+// 7. Wire Navigation, Map Mode Tabs, Incident Filters & Drawers
 function setupUIControls() {
+  document.querySelectorAll('.nav-tab').forEach((btn) => {
+    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+  });
+
+  window.addEventListener('hashchange', () => {
+    const h = window.location.hash.replace('#', '');
+    if (VALID_TABS.has(h)) switchTab(h, false);
+  });
+
+  // Mobile sidebar
+  const sidebar = document.getElementById('sidebar');
+  const backdrop = document.getElementById('sidebar-backdrop');
+  document.getElementById('open-sidebar-btn').addEventListener('click', () => {
+    sidebar.classList.remove('-translate-x-full');
+    backdrop.classList.remove('hidden');
+  });
+  const closeSidebar = () => {
+    sidebar.classList.add('-translate-x-full');
+    backdrop.classList.add('hidden');
+  };
+  document.getElementById('close-sidebar-btn').addEventListener('click', closeSidebar);
+  backdrop.addEventListener('click', closeSidebar);
+
+  // Network Map 3-mode tabs
   document.querySelectorAll('.view-tab').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.activeView = btn.dataset.view;
@@ -785,24 +913,25 @@ function setupUIControls() {
       document.getElementById('view-heatmap').classList.toggle('hidden', state.activeView !== 'heatmap');
       document.getElementById('zoom-controls').classList.toggle('hidden', state.activeView !== 'heatmap');
 
-      applyAllExplorerFilters();
+      requestAnimationFrame(() => applyAllExplorerFilters());
     });
   });
 
+  // Incident filters
   document.querySelectorAll('.inc-mode').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.incMode = btn.dataset.mode;
       document.querySelectorAll('.inc-mode').forEach((b) => {
-        b.className = 'inc-mode px-2 py-1 rounded text-slate-400 hover:text-white';
+        b.className = 'inc-mode px-2.5 py-1 rounded text-slate-400 hover:text-white';
       });
-      btn.className = 'inc-mode px-2 py-1 rounded bg-slate-700 text-white font-medium';
+      btn.className = 'inc-mode px-2.5 py-1 rounded bg-slate-700 text-white font-medium';
       loadIncidents();
     });
   });
 
   document.querySelectorAll('.inc-tab').forEach((btn) => {
     btn.addEventListener('click', () => {
-      state.incTab = btn.dataset.tab;
+      state.incTab = btn.dataset.incTab;
       document.querySelectorAll('.inc-tab').forEach((b) => {
         b.className = 'inc-tab px-2.5 py-1 rounded text-slate-400 hover:text-white';
       });
@@ -822,6 +951,7 @@ function setupUIControls() {
     loadIncidents();
   });
 
+  // Tower Drawer
   const drawer = document.getElementById('tower-drawer');
   document.getElementById('close-drawer-btn').addEventListener('click', () => {
     drawer.classList.add('hidden');
@@ -833,30 +963,6 @@ function setupUIControls() {
       drawer.classList.remove('flex');
     }
   });
-
-  const modal = document.getElementById('answers-modal');
-  document.getElementById('open-answers-btn').addEventListener('click', () => {
-    modal.classList.remove('hidden');
-    modal.classList.add('flex');
-  });
-  document.getElementById('close-answers-btn').addEventListener('click', () => {
-    modal.classList.add('hidden');
-    modal.classList.remove('flex');
-  });
-  modal.addEventListener('click', (e) => {
-    if (e.target === modal) {
-      modal.classList.add('hidden');
-      modal.classList.remove('flex');
-    }
-  });
-  document.getElementById('copy-answers-btn').addEventListener('click', async () => {
-    const txt = document.getElementById('answers-text').textContent;
-    await navigator.clipboard.writeText(txt);
-    document.getElementById('copy-status').textContent = 'Copied to clipboard!';
-    setTimeout(() => {
-      document.getElementById('copy-status').textContent = '';
-    }, 2500);
-  });
 }
 
 async function init() {
@@ -864,6 +970,11 @@ async function init() {
   setupUIControls();
   setupHeatmapEvents();
   setupTimelineEvents();
+
+  const initialHash = window.location.hash.replace('#', '');
+  if (VALID_TABS.has(initialHash)) {
+    switchTab(initialHash, false);
+  }
 
   const [sleepingData, overviewData, heatmapData, allIncData] = await Promise.all([
     fetchJSON('/api/sleeping-cells'),
@@ -884,4 +995,5 @@ async function init() {
 
 init().catch((err) => {
   console.error('NOC Console initialization error:', err);
+  document.getElementById('api-status-text').textContent = 'API Error';
 });
