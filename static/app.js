@@ -54,6 +54,39 @@ function formatNum(n, decimals = 0) {
   });
 }
 
+function getThemeColors() {
+  const styles = getComputedStyle(document.documentElement);
+  return {
+    bgCanvas: styles.getPropertyValue('--bg-canvas').trim() || '#090d16',
+    gridLine: styles.getPropertyValue('--grid-line').trim() || '#1e293b',
+    textSecondary: styles.getPropertyValue('--text-secondary').trim() || '#94a3b8',
+    dividerLine: styles.getPropertyValue('--divider-line').trim() || 'rgba(255,255,255,0.45)',
+    isLight: document.documentElement.getAttribute('data-theme') === 'light',
+  };
+}
+
+function applyTheme(theme) {
+  document.documentElement.setAttribute('data-theme', theme);
+  document.documentElement.classList.toggle('dark', theme === 'dark');
+  localStorage.setItem('noc_theme', theme);
+
+  const label = document.getElementById('theme-label');
+  const iconWrap = document.getElementById('theme-icon-wrap');
+  if (label) {
+    label.textContent = theme === 'dark' ? 'Light Mode' : 'Dark Mode';
+  }
+  if (iconWrap) {
+    const iconName = theme === 'dark' ? 'sun' : 'moon';
+    const iconColor = theme === 'dark' ? 'text-amber-400' : 'text-sky-400';
+    iconWrap.innerHTML = `<i data-lucide="${iconName}" class="w-3.5 h-3.5 ${iconColor}"></i>`;
+    lucide.createIcons();
+  }
+
+  if (state.heatmap) {
+    requestAnimationFrame(() => applyAllExplorerFilters());
+  }
+}
+
 // Sidebar Tab Switching + URL Hash Sync + Canvas Redraw Guard
 function switchTab(tabName, updateHash = true) {
   if (!VALID_TABS.has(tabName)) tabName = 'overview';
@@ -405,8 +438,9 @@ function drawTimeline() {
   canvas.width = width;
   canvas.height = height;
 
+  const theme = getThemeColors();
   const ctx = canvas.getContext('2d');
-  ctx.fillStyle = '#090d16';
+  ctx.fillStyle = theme.bgCanvas;
   ctx.fillRect(0, 0, width, height);
 
   const padL = 56;
@@ -420,10 +454,10 @@ function drawTimeline() {
   const hourly = state.overview.summary.hourly_traffic_gb || [];
   const maxGb = Math.max(100, ...hourly);
 
-  ctx.strokeStyle = '#1e293b';
+  ctx.strokeStyle = theme.gridLine;
   ctx.lineWidth = 1;
   ctx.font = '10px JetBrains Mono, monospace';
-  ctx.fillStyle = '#64748b';
+  ctx.fillStyle = theme.textSecondary;
   for (let i = 0; i <= 4; i++) {
     const y = trafficTop + (trafficH * i) / 4;
     ctx.beginPath();
@@ -492,14 +526,14 @@ function drawTimeline() {
   });
 
   const day2X = padL + plotW / 2;
-  ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+  ctx.strokeStyle = theme.dividerLine;
   ctx.setLineDash([4, 3]);
   ctx.beginPath();
   ctx.moveTo(day2X, trafficTop);
   ctx.lineTo(day2X, height - 10);
   ctx.stroke();
   ctx.setLineDash([]);
-  ctx.fillStyle = '#cbd5e1';
+  ctx.fillStyle = theme.textSecondary;
   ctx.fillText('Day 2 (00:00Z)', day2X + 6, trafficTop + 12);
 }
 
@@ -583,8 +617,9 @@ function drawHeatmap() {
     canvas.height = height;
   }
 
+  const theme = getThemeColors();
   const ctx = canvas.getContext('2d');
-  ctx.fillStyle = '#090d16';
+  ctx.fillStyle = theme.bgCanvas;
   ctx.fillRect(0, 0, width, height);
 
   const cols = hm.cols;
@@ -608,14 +643,14 @@ function drawHeatmap() {
     }
 
     if (isPinned) {
-      ctx.strokeStyle = '#ffffff';
+      ctx.strokeStyle = theme.isLight ? '#0f172a' : '#ffffff';
       ctx.lineWidth = 1;
       ctx.strokeRect(0, y + 0.5, width, Math.max(1, rowH - 1));
     }
   }
 
   const day2X = Math.floor((288 / cols) * width) + 0.5;
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
+  ctx.strokeStyle = theme.dividerLine;
   ctx.lineWidth = 1;
   ctx.setLineDash([4, 3]);
   ctx.beginPath();
@@ -627,7 +662,7 @@ function drawHeatmap() {
   if (state.hoverRow >= 0 && state.hoverRow < rows.length && state.hoverCol >= 0) {
     const hx = Math.floor(state.hoverCol * colW) + 0.5;
     const hy = state.hoverRow * rowH;
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.65)';
+    ctx.strokeStyle = theme.isLight ? 'rgba(15, 23, 42, 0.7)' : 'rgba(255, 255, 255, 0.65)';
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(hx, 0);
@@ -876,6 +911,14 @@ function renderSleepingCells(data) {
 
 // 7. Wire Navigation, Map Mode Tabs, Incident Filters & Drawers
 function setupUIControls() {
+  // Event delegation on document so lucide.createIcons() DOM replacement never breaks click handling
+  document.addEventListener('click', (e) => {
+    if (e.target.closest('#theme-toggle-btn')) {
+      const current = document.documentElement.getAttribute('data-theme') || 'dark';
+      applyTheme(current === 'dark' ? 'light' : 'dark');
+    }
+  });
+
   document.querySelectorAll('.nav-tab').forEach((btn) => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   });
@@ -966,6 +1009,7 @@ function setupUIControls() {
 }
 
 async function init() {
+  applyTheme(localStorage.getItem('noc_theme') || 'dark');
   lucide.createIcons();
   setupUIControls();
   setupHeatmapEvents();

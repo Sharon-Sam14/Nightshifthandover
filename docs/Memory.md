@@ -3,7 +3,7 @@
 - **Files**:
   - `src/`: `config.py`, `db.py`, `pipeline.py`, `inspect_data.py`, `api.py`
   - `docs/`: `PRD.md`, `Architecture.md`, `Rules.md`, `Phases.md`, `Design.md`, `ChangeRequest.md`, `Memory.md`
-  - `static/`: `index.html`, `app.js` | `tests/`: `test_rules.py`, `test_api.py` | `storage/noc.db`
+  - `static/`: `index.html`, `app.js` (Left-sidebar 5-tab SPA, Dark/Light theme toggle, theme-aware `<canvas>`) | `tests/`: `test_rules.py`, `test_api.py` | `storage/noc.db`
 - **SQLite Tables (`storage/noc.db`)**:
   - `summary`, `incidents` (31), `incidents_after` (27), `sleeping_cells` (1), `cell_matrix` (480), `clean_readings` (273,167+), `change_request` (1).
 - **FastAPI Endpoints (`src/api.py`, all JSON include `"handover_ref": "NOC-4779"`)**:

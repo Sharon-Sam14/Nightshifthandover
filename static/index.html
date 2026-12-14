@@ -23,13 +23,75 @@
     };
   </script>
   <style>
-    body { background-color: #090d16; color: #e2e8f0; }
+    :root {
+      --bg-canvas: #090d16;
+      --bg-card: #111827;
+      --bg-elevated: #090d16;
+      --border-subtle: #1e293b;
+      --text-primary: #f8fafc;
+      --text-secondary: #94a3b8;
+      --grid-line: #1e293b;
+      --divider-line: rgba(255, 255, 255, 0.45);
+    }
+    html[data-theme="light"] {
+      --bg-canvas: #f8fafc;
+      --bg-card: #ffffff;
+      --bg-elevated: #f1f5f9;
+      --border-subtle: #e2e8f0;
+      --text-primary: #0f172a;
+      --text-secondary: #475569;
+      --grid-line: #e2e8f0;
+      --divider-line: rgba(15, 23, 42, 0.45);
+    }
+    body { background-color: var(--bg-canvas); color: var(--text-primary); }
     .tabular-nums { font-variant-numeric: tabular-nums; }
+    html[data-theme="light"] body { background-color: #f8fafc !important; color: #0f172a !important; }
+    html[data-theme="light"] .bg-\[\#090d16\],
+    html[data-theme="light"] .bg-\[\#090d16\]\/95,
+    html[data-theme="light"] .bg-\[\#090d16\]\/60,
+    html[data-theme="light"] .bg-slate-950 { background-color: #f1f5f9 !important; }
+    html[data-theme="light"] .bg-\[\#111827\],
+    html[data-theme="light"] .bg-slate-900 { background-color: #ffffff !important; }
+    html[data-theme="light"] .border-\[\#1e293b\],
+    html[data-theme="light"] .border-slate-800,
+    html[data-theme="light"] .border-slate-700,
+    html[data-theme="light"] .divide-\[\#1e293b\]\/70 > :not([hidden]) ~ :not([hidden]) { border-color: #cbd5e1 !important; }
+    html[data-theme="light"] .text-white,
+    html[data-theme="light"] .text-slate-100 { color: #0f172a !important; }
+    html[data-theme="light"] .text-slate-200,
+    html[data-theme="light"] .text-slate-300 { color: #1e293b !important; }
+    html[data-theme="light"] .text-slate-400,
+    html[data-theme="light"] .text-slate-500 { color: #475569 !important; }
+    html[data-theme="light"] .bg-slate-800 { background-color: #e2e8f0 !important; color: #0f172a !important; }
+    html[data-theme="light"] .bg-slate-700 { background-color: #cbd5e1 !important; color: #0f172a !important; }
+    html[data-theme="light"] .hover\:bg-slate-800\/30:hover,
+    html[data-theme="light"] .hover\:bg-slate-800\/40:hover,
+    html[data-theme="light"] .hover\:bg-slate-800\/60:hover,
+    html[data-theme="light"] .hover\:bg-slate-800:hover,
+    html[data-theme="light"] .hover\:bg-slate-700:hover { background-color: #e2e8f0 !important; }
+    html[data-theme="light"] .hover\:text-white:hover { color: #0f172a !important; }
+    html[data-theme="light"] aside { background-color: #ffffff !important; border-color: #cbd5e1 !important; }
+    html[data-theme="light"] .text-emerald-300,
+    html[data-theme="light"] .text-emerald-400 { color: #047857 !important; }
+    html[data-theme="light"] .text-rose-300,
+    html[data-theme="light"] .text-rose-400 { color: #be123c !important; }
+    html[data-theme="light"] .text-sky-200,
+    html[data-theme="light"] .text-sky-300,
+    html[data-theme="light"] .text-sky-400 { color: #0369a1 !important; }
+    html[data-theme="light"] .text-amber-300,
+    html[data-theme="light"] .text-amber-400 { color: #b45309 !important; }
     ::-webkit-scrollbar { width: 8px; height: 8px; }
-    ::-webkit-scrollbar-track { background: #090d16; }
-    ::-webkit-scrollbar-thumb { background: #1e293b; border-radius: 4px; }
-    ::-webkit-scrollbar-thumb:hover { background: #334155; }
+    ::-webkit-scrollbar-track { background: var(--bg-canvas); }
+    ::-webkit-scrollbar-thumb { background: var(--border-subtle); border-radius: 4px; }
+    ::-webkit-scrollbar-thumb:hover { background: #64748b; }
   </style>
+  <script>
+    (function () {
+      const t = localStorage.getItem('noc_theme') || 'dark';
+      document.documentElement.setAttribute('data-theme', t);
+      document.documentElement.classList.toggle('dark', t === 'dark');
+    })();
+  </script>
 </head>
 <body class="font-sans antialiased min-h-screen bg-[#090d16] text-slate-200 flex">
   <!-- Mobile Sidebar Backdrop -->
@@ -99,12 +161,21 @@
     </div>
 
     <!-- Sidebar Footer -->
-    <div class="p-3 border-t border-[#1e293b] text-[11px] font-mono space-y-1.5">
-      <div class="flex items-center gap-2 text-emerald-300">
-        <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
-        <span id="api-status-text">API Connected</span>
+    <div class="p-3 border-t border-[#1e293b] text-[11px] font-mono space-y-2.5">
+      <button id="theme-toggle-btn" type="button" class="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-[#090d16] border border-[#1e293b] text-slate-300 hover:text-white transition">
+        <span class="flex items-center gap-2">
+          <span id="theme-icon-wrap" class="inline-flex items-center justify-center"><i data-lucide="sun" class="w-3.5 h-3.5 text-amber-400"></i></span>
+          <span id="theme-label">Light Mode</span>
+        </span>
+        <span class="text-[10px] text-slate-500">Theme</span>
+      </button>
+      <div class="space-y-1">
+        <div class="flex items-center gap-2 text-emerald-300">
+          <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+          <span id="api-status-text">API Connected</span>
+        </div>
+        <div id="sidebar-ref" class="text-slate-400">handover_ref: NOC-4779</div>
       </div>
-      <div id="sidebar-ref" class="text-slate-400">handover_ref: NOC-4779</div>
     </div>
   </aside>
 
@@ -351,10 +422,10 @@
 
       <!-- TAB 5: ANSWERS & RECEIPT -->
       <section id="tab-answers" class="tab-panel hidden space-y-4">
-        <div class="rounded-xl bg-sky-500/10 border border-sky-500/30 p-4 flex flex-wrap items-center justify-between gap-3">
-          <div class="flex items-center gap-2.5 text-xs text-sky-200">
-            <i data-lucide="info" class="w-4 h-4 text-sky-400 shrink-0"></i>
-            <span>Keep your <code class="font-mono px-1.5 py-0.5 rounded bg-[#090d16] text-sky-300">DGP1.&lt;RECEIPT_CODE&gt;</code> on <strong>Line 1</strong> of <code class="font-mono">README.md</code> before final submission.</span>
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="text-lg font-semibold text-white">Verified Handover Answers (A1–A7)</h2>
+            <p class="text-xs text-slate-400">handover_ref: NOC-4779 · Before &amp; After Change Request</p>
           </div>
           <button id="copy-all-answers-btn" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-sky-500 hover:bg-sky-400 text-slate-950 transition">
             <i data-lucide="copy" class="w-3.5 h-3.5"></i>
@@ -398,6 +469,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=2"></script>
+  <script src="/static/app.js?v=5"></script>
 </body>
 </html>

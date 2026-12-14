@@ -1,9 +1,8 @@
 # Design — DigiPlus NOC Console UI
 
-- **Palette (Dark NOC)**:
-  - Canvas background: `#090d16`
-  - Cards / panels: `#111827`
-  - Borders: `#1e293b`
+- **Palette (Dark NOC / Light Slate Toggle via CSS Variables + `localStorage.noc_theme`)**:
+  - Dark mode (`:root`): Canvas `#090d16`, Cards `#111827`, Borders `#1e293b`, Text `#f8fafc` / `#94a3b8`
+  - Light mode (`[data-theme="light"]`): Canvas `#f8fafc`, Cards `#ffffff`, Borders `#e2e8f0`, Text `#0f172a` / `#475569`
   - Healthy: `#10b981` (emerald)
   - Down / Unplanned: `#f43f5e` (rose)
   - Sleeping suspect: `#f59e0b` (amber)
