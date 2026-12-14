@@ -14,6 +14,6 @@
   - Built `src/api.py` serving `/` + `/static/*` and `/api/overview`, `/api/incidents`, `/api/heatmap`, `/api/sleeping-cells`.
   - Added middleware enforcing `"handover_ref": "NOC-4779"` on every JSON response + structured JSON request logs.
   - Added `tests/test_api.py` (`TestClient`); `python -m pytest -q` passed (`5 passed`).
-- **Phase 3 / Gate 4 (NOC Console UI & Polish) — PENDING**:
-  - `static/index.html` + `static/app.js` (Incidents Explorer, 480×576 `<canvas>` Heatmap, Sleeping-Cell Suspects, drill-down drawer).
-  - End-to-end verification, update `README.md` benchmarks & scope cuts; final commit.
+- **Phase 3 / Gate 4 (NOC Console UI & Polish) — DONE**:
+  - Built `static/index.html` + `static/app.js` (header + Copy Answers modal, 5 KPI cards, 480×576 `<canvas>` heatmap with zoom/filters/tooltip/pinning, Incidents Explorer, Sleeping-Cell Suspects with 24h Day 1 vs Day 2 chart).
+  - Updated `Memory.md`; verified `python -m pytest -q` (`5 passed`).

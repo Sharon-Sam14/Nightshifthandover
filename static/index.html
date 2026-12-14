@@ -1,11 +1,268 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="dark">
 <head>
   <meta charset="UTF-8" />
-  <title>DigiPlus NOC — Night Shift Handover</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NOC-4779 · DigiPlus Night Shift Handover Console</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/lucide@latest"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'system-ui', 'sans-serif'],
+            mono: ['JetBrains Mono', 'ui-monospace', 'SFMono-Regular', 'monospace'],
+          },
+          colors: {
+            noc: {
+              bg: '#090d16',
+              card: '#111827',
+              border: '#1e293b',
+            }
+          }
+        }
+      }
+    };
+  </script>
+  <style>
+    body { background-color: #090d16; color: #e2e8f0; }
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-track { background: #090d16; }
+    ::-webkit-scrollbar-thumb { background: #1e293b; border-radius: 4px; }
+    ::-webkit-scrollbar-thumb:hover { background: #334155; }
+  </style>
 </head>
-<body>
-  <h1>DigiPlus NOC Handover Console (NOC-4779)</h1>
-  <p>API ready. Full UI coming in Phase 3.</p>
+<body class="font-sans antialiased min-h-screen bg-[#090d16] text-slate-200">
+  <!-- Executive Command Header -->
+  <header class="sticky top-0 z-30 border-b border-[#1e293b] bg-[#090d16]/95 backdrop-blur">
+    <div class="max-w-[1600px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+      <div class="flex items-center gap-3 min-w-0">
+        <div class="w-9 h-9 rounded-lg bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center shrink-0">
+          <i data-lucide="activity" class="w-5 h-5 text-emerald-400"></i>
+        </div>
+        <div class="min-w-0">
+          <h1 class="text-sm sm:text-base font-semibold tracking-tight text-white truncate">
+            NOC-4779 · Night Shift Handover Console
+          </h1>
+          <p class="text-xs text-slate-400 truncate">
+            48h Window: 2026-12-07 00:00Z → 2026-12-08 23:55Z · 480 Cells × 576 Intervals
+          </p>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-2.5 shrink-0">
+        <span id="speed-pill" class="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-mono tabular-nums bg-[#111827] border border-[#1e293b] text-slate-300">
+          <i data-lucide="zap" class="w-3.5 h-3.5 text-amber-400"></i>
+          <span>Loading benchmark...</span>
+        </span>
+        <span id="handover-badge" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-mono bg-emerald-500/10 border border-emerald-500/30 text-emerald-300">
+          <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+          handover_ref: NOC-4779
+        </span>
+        <button id="open-answers-btn" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-sky-500 hover:bg-sky-400 text-slate-950 transition shadow-sm">
+          <i data-lucide="clipboard-check" class="w-3.5 h-3.5"></i>
+          <span>Copy Answers (A1–A5)</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-[1600px] mx-auto px-4 sm:px-6 py-5 space-y-5">
+    <!-- KPI Bento Strip -->
+    <section class="grid grid-cols-2 lg:grid-cols-5 gap-3">
+      <div class="rounded-xl bg-[#111827] border border-[#1e293b] p-4">
+        <div class="flex items-center justify-between text-xs text-slate-400">
+          <span>Clean Readings (A1)</span>
+          <i data-lucide="database" class="w-4 h-4 text-slate-500"></i>
+        </div>
+        <div id="kpi-a1" class="mt-2 text-2xl font-bold font-mono tabular-nums text-white">—</div>
+        <div id="kpi-a1-sub" class="mt-1 text-xs font-mono tabular-nums text-slate-400">— dupes removed</div>
+      </div>
+
+      <div class="rounded-xl bg-[#111827] border border-[#1e293b] p-4">
+        <div class="flex items-center justify-between text-xs text-slate-400">
+          <span>Traffic Carried (A2, GB)</span>
+          <i data-lucide="arrow-down-circle" class="w-4 h-4 text-emerald-400"></i>
+        </div>
+        <div id="kpi-a2" class="mt-2 text-2xl font-bold font-mono tabular-nums text-emerald-400">—</div>
+        <div class="mt-1 text-xs font-mono text-slate-400">1 GB = 1,000,000,000 B</div>
+      </div>
+
+      <div class="rounded-xl bg-[#111827] border border-[#1e293b] p-4">
+        <div class="flex items-center justify-between text-xs text-slate-400">
+          <span>Unplanned Incidents (A3)</span>
+          <i data-lucide="alert-triangle" class="w-4 h-4 text-rose-400"></i>
+        </div>
+        <div id="kpi-a3" class="mt-2 text-2xl font-bold font-mono tabular-nums text-rose-400">—</div>
+        <div id="kpi-a3-sub" class="mt-1 text-xs font-mono tabular-nums text-slate-400">— total (— planned)</div>
+      </div>
+
+      <div class="rounded-xl bg-[#111827] border border-[#1e293b] p-4">
+        <div class="flex items-center justify-between text-xs text-slate-400">
+          <span>Mean PRB Util (A4, %)</span>
+          <i data-lucide="gauge" class="w-4 h-4 text-sky-400"></i>
+        </div>
+        <div id="kpi-a4" class="mt-2 text-2xl font-bold font-mono tabular-nums text-sky-400">—</div>
+        <div class="mt-1 text-xs text-slate-400">CHARLIE ×100 normalized</div>
+      </div>
+
+      <div class="col-span-2 lg:col-span-1 rounded-xl bg-[#111827] border border-[#1e293b] p-4">
+        <div class="flex items-center justify-between text-xs text-slate-400">
+          <span>Sleeping Cells (A5)</span>
+          <i data-lucide="moon" class="w-4 h-4 text-amber-400"></i>
+        </div>
+        <div id="kpi-a5" class="mt-2 text-2xl font-bold font-mono tabular-nums text-amber-400">—</div>
+        <div class="mt-1 text-xs text-slate-400">Day 2 silent w/ avail&gt;0</div>
+      </div>
+    </section>
+
+    <!-- Interactive 480x576 Network Heatmap -->
+    <section class="rounded-xl bg-[#111827] border border-[#1e293b] overflow-hidden">
+      <div class="px-4 py-3 border-b border-[#1e293b] flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 class="text-sm font-semibold text-white flex items-center gap-2">
+            <i data-lucide="grid" class="w-4 h-4 text-sky-400"></i>
+            <span>480 Cells × 576 Intervals Network Heatmap</span>
+            <span id="heatmap-count" class="text-xs font-mono text-slate-400">(480 cells)</span>
+          </h2>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <!-- Vendor Filter -->
+          <select id="hm-vendor" class="px-2.5 py-1.5 rounded-lg text-xs bg-[#090d16] border border-[#1e293b] text-slate-200 focus:outline-none focus:border-sky-500">
+            <option value="ALL">Vendor: ALL</option>
+            <option value="ALPHA">ALPHA</option>
+            <option value="BRAVO">BRAVO</option>
+            <option value="CHARLIE">CHARLIE</option>
+          </select>
+
+          <!-- Status Filter -->
+          <select id="hm-status" class="px-2.5 py-1.5 rounded-lg text-xs bg-[#090d16] border border-[#1e293b] text-slate-200 focus:outline-none focus:border-sky-500">
+            <option value="ALL">Status: All</option>
+            <option value="DOWN">Unplanned Down</option>
+            <option value="SLEEPING">Sleeping</option>
+            <option value="PLANNED">Planned Maint</option>
+          </select>
+
+          <!-- Search -->
+          <input id="hm-search" type="text" placeholder="Filter cell_id or site_id..." class="px-2.5 py-1.5 rounded-lg text-xs font-mono bg-[#090d16] border border-[#1e293b] text-slate-200 placeholder-slate-500 focus:outline-none focus:border-sky-500 w-44" />
+
+          <!-- Horizontal Zoom -->
+          <div class="inline-flex rounded-lg border border-[#1e293b] bg-[#090d16] p-0.5 text-xs font-mono">
+            <button data-zoom="1" class="zoom-btn px-2 py-1 rounded bg-sky-500/20 text-sky-300">1x</button>
+            <button data-zoom="2" class="zoom-btn px-2 py-1 rounded text-slate-400 hover:text-white">2x</button>
+            <button data-zoom="4" class="zoom-btn px-2 py-1 rounded text-slate-400 hover:text-white">4x</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Legend + Pinned Cell Bar -->
+      <div class="px-4 py-2 bg-[#090d16]/60 border-b border-[#1e293b] flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div class="flex flex-wrap items-center gap-3">
+          <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-[#10b981]"></span>Healthy</span>
+          <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-[#f43f5e]"></span>Unplanned Down</span>
+          <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-[#38bdf8]"></span>Planned Maint</span>
+          <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-[#f59e0b]"></span>Sleeping</span>
+          <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-[#334155]"></span>Missing</span>
+          <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-[#1f2937] border border-slate-600"></span>Decommissioned</span>
+        </div>
+        <div id="pinned-bar" class="hidden items-center gap-2 font-mono text-sky-300">
+          <span id="pinned-label"></span>
+          <button id="unpin-btn" class="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px]">Unpin</button>
+        </div>
+      </div>
+
+      <!-- Canvas Container -->
+      <div class="relative overflow-x-auto bg-[#090d16]" id="heatmap-scroll">
+        <canvas id="heatmap-canvas" class="block cursor-crosshair"></canvas>
+      </div>
+    </section>
+
+    <!-- Two-Column Operational Triage Section -->
+    <section class="grid grid-cols-1 xl:grid-cols-12 gap-5">
+      <!-- Left: Incidents Explorer -->
+      <div class="xl:col-span-7 rounded-xl bg-[#111827] border border-[#1e293b] flex flex-col overflow-hidden">
+        <div class="px-4 py-3 border-b border-[#1e293b] flex flex-wrap items-center justify-between gap-3">
+          <h2 class="text-sm font-semibold text-white flex items-center gap-2">
+            <i data-lucide="shield-alert" class="w-4 h-4 text-rose-400"></i>
+            <span>Incidents Explorer</span>
+            <span id="inc-count" class="text-xs font-mono text-slate-400"></span>
+          </h2>
+          <div class="flex flex-wrap items-center gap-2">
+            <div class="inline-flex rounded-lg border border-[#1e293b] bg-[#090d16] p-0.5 text-xs">
+              <button data-tab="unplanned" class="inc-tab px-2.5 py-1 rounded bg-rose-500/20 text-rose-300 font-medium">Unplanned</button>
+              <button data-tab="planned" class="inc-tab px-2.5 py-1 rounded text-slate-400 hover:text-white">Planned</button>
+              <button data-tab="all" class="inc-tab px-2.5 py-1 rounded text-slate-400 hover:text-white">All</button>
+            </div>
+            <input id="inc-search" type="text" placeholder="Search site, cell, ticket..." class="px-2.5 py-1.5 rounded-lg text-xs font-mono bg-[#090d16] border border-[#1e293b] text-slate-200 placeholder-slate-500 focus:outline-none focus:border-sky-500 w-44" />
+          </div>
+        </div>
+
+        <div class="overflow-auto max-h-[460px]">
+          <table class="w-full text-left border-collapse text-xs">
+            <thead class="sticky top-0 bg-[#090d16] text-slate-400 border-b border-[#1e293b]">
+              <tr>
+                <th class="py-2.5 px-3 font-medium">Site / Vendor</th>
+                <th class="py-2.5 px-3 font-medium">Status</th>
+                <th class="py-2.5 px-3 font-medium">Affected Cells</th>
+                <th class="py-2.5 px-3 font-medium">UTC Window</th>
+                <th class="py-2.5 px-3 font-medium text-right">Dur</th>
+                <th class="py-2.5 px-3 font-medium">Ticket</th>
+              </tr>
+            </thead>
+            <tbody id="incidents-tbody" class="divide-y divide-[#1e293b]/70"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Right: Sleeping-Cell Suspects -->
+      <div class="xl:col-span-5 rounded-xl bg-[#111827] border border-[#1e293b] flex flex-col overflow-hidden">
+        <div class="px-4 py-3 border-b border-[#1e293b] flex items-center justify-between">
+          <h2 class="text-sm font-semibold text-white flex items-center gap-2">
+            <i data-lucide="moon-star" class="w-4 h-4 text-amber-400"></i>
+            <span>Sleeping-Cell Suspects (Day 2)</span>
+          </h2>
+          <span class="text-xs font-mono text-amber-300 bg-amber-500/10 border border-amber-500/30 px-2 py-0.5 rounded-full">avail_sec &gt; 0</span>
+        </div>
+        <div id="sleeping-container" class="p-4 space-y-4 overflow-auto max-h-[460px]"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Floating Heatmap Tooltip -->
+  <div id="hm-tooltip" class="fixed z-50 pointer-events-none hidden rounded-lg bg-[#090d16]/95 border border-slate-700 shadow-2xl px-3 py-2 text-xs font-mono space-y-1 min-w-[230px]"></div>
+
+  <!-- Copy Answers Modal -->
+  <div id="answers-modal" class="fixed inset-0 z-50 hidden items-center justify-center bg-black/70 backdrop-blur-sm p-4">
+    <div class="w-full max-w-xl rounded-2xl bg-[#111827] border border-[#1e293b] shadow-2xl overflow-hidden">
+      <div class="px-5 py-3.5 border-b border-[#1e293b] flex items-center justify-between">
+        <h3 class="text-sm font-semibold text-white flex items-center gap-2">
+          <i data-lucide="clipboard-check" class="w-4 h-4 text-sky-400"></i>
+          <span>Verified Handover Answers (A1–A5)</span>
+        </h3>
+        <button id="close-answers-btn" class="text-slate-400 hover:text-white">
+          <i data-lucide="x" class="w-4 h-4"></i>
+        </button>
+      </div>
+      <div class="p-5 space-y-3 text-xs">
+        <pre id="answers-text" class="p-3.5 rounded-lg bg-[#090d16] border border-[#1e293b] font-mono text-slate-200 whitespace-pre-wrap leading-relaxed"></pre>
+        <div class="flex items-center justify-between pt-1">
+          <span id="copy-status" class="text-emerald-400 font-mono"></span>
+          <button id="copy-answers-btn" class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-medium transition">
+            <i data-lucide="copy" class="w-3.5 h-3.5"></i>
+            <span>Copy to Clipboard</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
 </body>
 </html>
