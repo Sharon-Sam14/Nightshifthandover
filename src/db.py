@@ -21,8 +21,11 @@ def init_db(conn: sqlite3.Connection) -> None:
         """
         DROP TABLE IF EXISTS summary;
         DROP TABLE IF EXISTS incidents;
+        DROP TABLE IF EXISTS incidents_after;
         DROP TABLE IF EXISTS sleeping_cells;
         DROP TABLE IF EXISTS cell_matrix;
+        DROP TABLE IF EXISTS clean_readings;
+        DROP TABLE IF EXISTS change_request;
 
         CREATE TABLE summary (
             id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -39,6 +42,7 @@ def init_db(conn: sqlite3.Connection) -> None:
             workers INTEGER NOT NULL,
             elapsed_sec REAL NOT NULL,
             rows_per_sec REAL NOT NULL,
+            hourly_traffic_gb TEXT NOT NULL,
             generated_at TEXT NOT NULL
         );
 
@@ -89,6 +93,47 @@ def init_db(conn: sqlite3.Connection) -> None:
             slots TEXT NOT NULL
         );
 
+        CREATE TABLE incidents_after (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            site_id TEXT NOT NULL,
+            cluster TEXT NOT NULL,
+            vendor TEXT NOT NULL,
+            start_ts TEXT NOT NULL,
+            end_ts TEXT NOT NULL,
+            duration_min INTEGER NOT NULL,
+            affected_cells TEXT NOT NULL,
+            cell_count INTEGER NOT NULL,
+            classification TEXT NOT NULL,
+            ticket TEXT,
+            activity TEXT
+        );
+
+        CREATE TABLE clean_readings (
+            cell_id TEXT NOT NULL,
+            ts TEXT NOT NULL,
+            ingest_seq INTEGER NOT NULL,
+            dl_bytes_total INTEGER NOT NULL,
+            prb_util TEXT NOT NULL,
+            avail_sec INTEGER NOT NULL,
+            PRIMARY KEY (cell_id, ts)
+        );
+
+        CREATE TABLE change_request (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            applied INTEGER NOT NULL,
+            late_file TEXT NOT NULL,
+            late_rows_processed INTEGER NOT NULL,
+            late_rows_applied INTEGER NOT NULL,
+            min_down_intervals INTEGER NOT NULL,
+            before_traffic_gb REAL NOT NULL,
+            before_unplanned_incidents INTEGER NOT NULL,
+            after_traffic_gb REAL NOT NULL,
+            after_total_incidents INTEGER NOT NULL,
+            after_planned_incidents INTEGER NOT NULL,
+            after_unplanned_incidents INTEGER NOT NULL,
+            applied_at TEXT NOT NULL
+        );
+
         CREATE INDEX idx_incidents_site ON incidents(site_id);
         CREATE INDEX idx_incidents_class ON incidents(classification);
         CREATE INDEX idx_cell_matrix_site ON cell_matrix(site_id);
@@ -103,6 +148,7 @@ def save_results(
     incidents: list[dict],
     sleeping_cells: list[dict],
     cell_matrix: list[dict],
+    clean_readings: list[tuple] | None = None,
 ) -> None:
     """Persist all pipeline outputs inside a single SQLite transaction."""
     with conn:
@@ -111,11 +157,11 @@ def save_results(
             INSERT INTO summary (
                 id, handover_ref, raw_rows, clean_rows, duplicate_rows,
                 total_traffic_gb, total_incidents, planned_incidents, unplanned_incidents,
-                mean_prb_util, sleeping_cells_count, workers, elapsed_sec, rows_per_sec, generated_at
+                mean_prb_util, sleeping_cells_count, workers, elapsed_sec, rows_per_sec, hourly_traffic_gb, generated_at
             ) VALUES (
                 1, :handover_ref, :raw_rows, :clean_rows, :duplicate_rows,
                 :total_traffic_gb, :total_incidents, :planned_incidents, :unplanned_incidents,
-                :mean_prb_util, :sleeping_cells_count, :workers, :elapsed_sec, :rows_per_sec, :generated_at
+                :mean_prb_util, :sleeping_cells_count, :workers, :elapsed_sec, :rows_per_sec, :hourly_traffic_gb, :generated_at
             )
             """,
             summary_row,
@@ -174,4 +220,56 @@ def save_results(
             )
             """,
             cell_matrix,
+        )
+
+        if clean_readings:
+            conn.executemany(
+                """
+                INSERT INTO clean_readings (
+                    cell_id, ts, ingest_seq, dl_bytes_total, prb_util, avail_sec
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                clean_readings,
+            )
+
+
+def save_change_request_results(
+    conn: sqlite3.Connection,
+    cr_row: dict,
+    incidents_after: list[dict],
+) -> None:
+    """Persist post-change incidents and A6/A7 summary in SQLite."""
+    with conn:
+        conn.execute("DELETE FROM change_request")
+        conn.execute("DELETE FROM incidents_after")
+        conn.execute(
+            """
+            INSERT INTO change_request (
+                id, applied, late_file, late_rows_processed, late_rows_applied,
+                min_down_intervals, before_traffic_gb, before_unplanned_incidents,
+                after_traffic_gb, after_total_incidents, after_planned_incidents,
+                after_unplanned_incidents, applied_at
+            ) VALUES (
+                1, :applied, :late_file, :late_rows_processed, :late_rows_applied,
+                :min_down_intervals, :before_traffic_gb, :before_unplanned_incidents,
+                :after_traffic_gb, :after_total_incidents, :after_planned_incidents,
+                :after_unplanned_incidents, :applied_at
+            )
+            """,
+            cr_row,
+        )
+        conn.executemany(
+            """
+            INSERT INTO incidents_after (
+                site_id, cluster, vendor, start_ts, end_ts, duration_min,
+                affected_cells, cell_count, classification, ticket, activity
+            ) VALUES (
+                :site_id, :cluster, :vendor, :start_ts, :end_ts, :duration_min,
+                :affected_cells, :cell_count, :classification, :ticket, :activity
+            )
+            """,
+            [
+                {**inc, "affected_cells": json.dumps(inc["affected_cells"])}
+                for inc in incidents_after
+            ],
         )

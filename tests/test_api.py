@@ -24,6 +24,9 @@ def test_overview_contract():
     assert data["summary"]["mean_prb_util"] == 42.08
     assert data["summary"]["sleeping_cells_count"] == 1
     assert len(data["vendor_breakdown"]) == 3
+    assert data["change_request"]["applied"] == 1
+    assert data["change_request"]["after_traffic_gb"] == 68567.39
+    assert data["change_request"]["after_unplanned_incidents"] == 21
 
 
 def test_incidents_contract_and_filters():
@@ -52,6 +55,11 @@ def test_incidents_contract_and_filters():
     unplanned = client.get("/api/incidents?classification=unplanned").json()
     assert unplanned["handover_ref"] == "NOC-4779"
     assert unplanned["count"] == 25
+
+    after_unplanned = client.get("/api/incidents?mode=after&classification=unplanned").json()
+    assert after_unplanned["handover_ref"] == "NOC-4779"
+    assert after_unplanned["mode"] == "after"
+    assert after_unplanned["count"] == 21
 
 
 def test_heatmap_contract():

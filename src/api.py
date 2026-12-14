@@ -102,16 +102,20 @@ def get_overview() -> JSONResponse:
             ORDER BY vendor
             """
         ).fetchall()
+        cr_row = conn.execute("SELECT * FROM change_request WHERE id = 1").fetchone()
     finally:
         conn.close()
 
+    summary["hourly_traffic_gb"] = json.loads(summary.get("hourly_traffic_gb", "[]"))
+    change_request = dict(cr_row) if cr_row else {"applied": 0}
     return JSONResponse(
         {
             "handover_ref": HANDOVER_REF,
             "summary": summary,
+            "change_request": change_request,
             "benchmark": {
-                "workers_1_rows_per_sec": 86191.6,
-                "workers_4_rows_per_sec": 90241.4,
+                "workers_1_rows_per_sec": 77876.1,
+                "workers_4_rows_per_sec": 87026.6,
                 "active_run_workers": summary["workers"],
                 "active_run_rows_per_sec": summary["rows_per_sec"],
             },
@@ -130,8 +134,10 @@ def get_incidents(
     site_id: Optional[str] = Query(default=None),
     vendor: Optional[str] = Query(default=None),
     search: Optional[str] = Query(default=None),
+    mode: str = Query(default="before", description="before (baseline) or after (post-change request)"),
 ) -> JSONResponse:
     """Return filterable site-level outage incidents (Rules R4-R6)."""
+    table_name = "incidents_after" if mode.lower() == "after" else "incidents"
     clauses = []
     params: list[str] = []
 
@@ -153,7 +159,7 @@ def get_incidents(
         params.extend([like, like, like, like, like])
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    sql = f"SELECT * FROM incidents {where_sql} ORDER BY start_ts ASC, site_id ASC"
+    sql = f"SELECT * FROM {table_name} {where_sql} ORDER BY start_ts ASC, site_id ASC"
 
     conn = get_connection()
     try:
@@ -182,6 +188,7 @@ def get_incidents(
     return JSONResponse(
         {
             "handover_ref": HANDOVER_REF,
+            "mode": "after" if mode.lower() == "after" else "before",
             "count": len(incidents),
             "incidents": incidents,
         }

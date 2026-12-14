@@ -17,13 +17,6 @@
           fontFamily: {
             sans: ['Inter', 'system-ui', 'sans-serif'],
             mono: ['JetBrains Mono', 'ui-monospace', 'SFMono-Regular', 'monospace'],
-          },
-          colors: {
-            noc: {
-              bg: '#090d16',
-              card: '#111827',
-              border: '#1e293b',
-            }
           }
         }
       }
@@ -51,7 +44,7 @@
             NOC-4779 · Night Shift Handover Console
           </h1>
           <p class="text-xs text-slate-400 truncate">
-            48h Window: 2026-12-07 00:00Z → 2026-12-08 23:55Z · 480 Cells × 576 Intervals
+            48h Window: 2026-12-07 00:00Z → 2026-12-08 23:55Z · 160 Towers · 480 Cells
           </p>
         </div>
       </div>
@@ -91,7 +84,7 @@
           <i data-lucide="arrow-down-circle" class="w-4 h-4 text-emerald-400"></i>
         </div>
         <div id="kpi-a2" class="mt-2 text-2xl font-bold font-mono tabular-nums text-emerald-400">—</div>
-        <div class="mt-1 text-xs font-mono text-slate-400">1 GB = 1,000,000,000 B</div>
+        <div id="kpi-a2-sub" class="mt-1 text-xs font-mono text-slate-400">1 GB = 1,000,000,000 B</div>
       </div>
 
       <div class="rounded-xl bg-[#111827] border border-[#1e293b] p-4">
@@ -118,23 +111,30 @@
           <i data-lucide="moon" class="w-4 h-4 text-amber-400"></i>
         </div>
         <div id="kpi-a5" class="mt-2 text-2xl font-bold font-mono tabular-nums text-amber-400">—</div>
-        <div class="mt-1 text-xs text-slate-400">Day 2 silent w/ avail&gt;0</div>
+        <div class="mt-1 text-xs text-slate-400">MH6502-1 · Day 2 silent</div>
       </div>
     </section>
 
-    <!-- Interactive 480x576 Network Heatmap -->
+    <!-- 3-Mode Interactive Visual Explorer -->
     <section class="rounded-xl bg-[#111827] border border-[#1e293b] overflow-hidden">
+      <!-- Explorer Header & Mode Tabs -->
       <div class="px-4 py-3 border-b border-[#1e293b] flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 class="text-sm font-semibold text-white flex items-center gap-2">
-            <i data-lucide="grid" class="w-4 h-4 text-sky-400"></i>
-            <span>480 Cells × 576 Intervals Network Heatmap</span>
-            <span id="heatmap-count" class="text-xs font-mono text-slate-400">(480 cells)</span>
-          </h2>
+        <div class="flex flex-wrap items-center gap-2">
+          <button data-view="towers" class="view-tab inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-sky-500/20 text-sky-300 border border-sky-500/30">
+            <i data-lucide="radio-tower" class="w-3.5 h-3.5"></i>
+            <span>Cluster &amp; Tower Health</span>
+          </button>
+          <button data-view="timeline" class="view-tab inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-slate-400 hover:text-white border border-transparent">
+            <i data-lucide="line-chart" class="w-3.5 h-3.5"></i>
+            <span>48h Timeline &amp; Traffic</span>
+          </button>
+          <button data-view="heatmap" class="view-tab inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-slate-400 hover:text-white border border-transparent">
+            <i data-lucide="grid" class="w-3.5 h-3.5"></i>
+            <span>480 × 576 Cell Matrix</span>
+          </button>
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
-          <!-- Vendor Filter -->
           <select id="hm-vendor" class="px-2.5 py-1.5 rounded-lg text-xs bg-[#090d16] border border-[#1e293b] text-slate-200 focus:outline-none focus:border-sky-500">
             <option value="ALL">Vendor: ALL</option>
             <option value="ALPHA">ALPHA</option>
@@ -142,19 +142,17 @@
             <option value="CHARLIE">CHARLIE</option>
           </select>
 
-          <!-- Status Filter -->
           <select id="hm-status" class="px-2.5 py-1.5 rounded-lg text-xs bg-[#090d16] border border-[#1e293b] text-slate-200 focus:outline-none focus:border-sky-500">
             <option value="ALL">Status: All</option>
             <option value="DOWN">Unplanned Down</option>
             <option value="SLEEPING">Sleeping</option>
             <option value="PLANNED">Planned Maint</option>
+            <option value="DECOMM">Decommissioned</option>
           </select>
 
-          <!-- Search -->
-          <input id="hm-search" type="text" placeholder="Filter cell_id or site_id..." class="px-2.5 py-1.5 rounded-lg text-xs font-mono bg-[#090d16] border border-[#1e293b] text-slate-200 placeholder-slate-500 focus:outline-none focus:border-sky-500 w-44" />
+          <input id="hm-search" type="text" placeholder="Filter site, cluster, cell..." class="px-2.5 py-1.5 rounded-lg text-xs font-mono bg-[#090d16] border border-[#1e293b] text-slate-200 placeholder-slate-500 focus:outline-none focus:border-sky-500 w-44" />
 
-          <!-- Horizontal Zoom -->
-          <div class="inline-flex rounded-lg border border-[#1e293b] bg-[#090d16] p-0.5 text-xs font-mono">
+          <div id="zoom-controls" class="hidden inline-flex rounded-lg border border-[#1e293b] bg-[#090d16] p-0.5 text-xs font-mono">
             <button data-zoom="1" class="zoom-btn px-2 py-1 rounded bg-sky-500/20 text-sky-300">1x</button>
             <button data-zoom="2" class="zoom-btn px-2 py-1 rounded text-slate-400 hover:text-white">2x</button>
             <button data-zoom="4" class="zoom-btn px-2 py-1 rounded text-slate-400 hover:text-white">4x</button>
@@ -162,7 +160,7 @@
         </div>
       </div>
 
-      <!-- Legend + Pinned Cell Bar -->
+      <!-- Shared Legend Bar -->
       <div class="px-4 py-2 bg-[#090d16]/60 border-b border-[#1e293b] flex flex-wrap items-center justify-between gap-3 text-xs">
         <div class="flex flex-wrap items-center gap-3">
           <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-[#10b981]"></span>Healthy</span>
@@ -172,14 +170,33 @@
           <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-[#334155]"></span>Missing</span>
           <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-[#1f2937] border border-slate-600"></span>Decommissioned</span>
         </div>
-        <div id="pinned-bar" class="hidden items-center gap-2 font-mono text-sky-300">
-          <span id="pinned-label"></span>
-          <button id="unpin-btn" class="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px]">Unpin</button>
+        <div class="flex items-center gap-3">
+          <span id="explorer-count" class="font-mono text-slate-400"></span>
+          <div id="pinned-bar" class="hidden items-center gap-2 font-mono text-sky-300">
+            <span id="pinned-label"></span>
+            <button id="unpin-btn" class="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px]">Unpin</button>
+          </div>
         </div>
       </div>
 
-      <!-- Canvas Container -->
-      <div class="relative overflow-x-auto bg-[#090d16]" id="heatmap-scroll">
+      <!-- TAB 1: Cluster & Tower Health Grid -->
+      <div id="view-towers" class="p-4 max-h-[540px] overflow-y-auto">
+        <div id="towers-grid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-5 gap-3"></div>
+      </div>
+
+      <!-- TAB 2: 48-Hour Network Timeline & Traffic Chart -->
+      <div id="view-timeline" class="hidden p-4 bg-[#090d16]">
+        <div class="flex items-center justify-between text-xs text-slate-400 mb-2 font-mono">
+          <span>Top: Hourly Network Traffic (GB/hr) · Bottom: Site Outage Swimlanes (31 Incidents)</span>
+          <span>Day 1 (2026-12-07) | Day 2 (2026-12-08)</span>
+        </div>
+        <div class="relative overflow-x-auto">
+          <canvas id="timeline-canvas" class="block w-full cursor-crosshair"></canvas>
+        </div>
+      </div>
+
+      <!-- TAB 3: Full 480x576 Cell-Time Heatmap -->
+      <div id="view-heatmap" class="hidden relative overflow-x-auto bg-[#090d16]">
         <canvas id="heatmap-canvas" class="block cursor-crosshair"></canvas>
       </div>
     </section>
@@ -195,6 +212,10 @@
             <span id="inc-count" class="text-xs font-mono text-slate-400"></span>
           </h2>
           <div class="flex flex-wrap items-center gap-2">
+            <div class="inline-flex rounded-lg border border-[#1e293b] bg-[#090d16] p-0.5 text-xs">
+              <button data-mode="before" class="inc-mode px-2 py-1 rounded bg-slate-700 text-white font-medium">Before</button>
+              <button data-mode="after" class="inc-mode px-2 py-1 rounded text-slate-400 hover:text-white">After (CR)</button>
+            </div>
             <div class="inline-flex rounded-lg border border-[#1e293b] bg-[#090d16] p-0.5 text-xs">
               <button data-tab="unplanned" class="inc-tab px-2.5 py-1 rounded bg-rose-500/20 text-rose-300 font-medium">Unplanned</button>
               <button data-tab="planned" class="inc-tab px-2.5 py-1 rounded text-slate-400 hover:text-white">Planned</button>
@@ -235,8 +256,24 @@
     </section>
   </main>
 
-  <!-- Floating Heatmap Tooltip -->
-  <div id="hm-tooltip" class="fixed z-50 pointer-events-none hidden rounded-lg bg-[#090d16]/95 border border-slate-700 shadow-2xl px-3 py-2 text-xs font-mono space-y-1 min-w-[230px]"></div>
+  <!-- Floating Tooltip (Heatmap & Timeline) -->
+  <div id="hm-tooltip" class="fixed z-50 pointer-events-none hidden rounded-lg bg-[#090d16]/95 border border-slate-700 shadow-2xl px-3 py-2 text-xs font-mono space-y-1 min-w-[240px]"></div>
+
+  <!-- Tower Detail Drawer -->
+  <div id="tower-drawer" class="fixed inset-0 z-50 hidden justify-end bg-black/60 backdrop-blur-sm">
+    <div class="w-full max-w-lg bg-[#111827] border-l border-[#1e293b] h-full flex flex-col shadow-2xl">
+      <div class="px-5 py-4 border-b border-[#1e293b] flex items-center justify-between">
+        <div>
+          <h3 id="drawer-title" class="text-base font-mono font-bold text-white"></h3>
+          <p id="drawer-subtitle" class="text-xs text-slate-400 mt-0.5"></p>
+        </div>
+        <button id="close-drawer-btn" class="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800">
+          <i data-lucide="x" class="w-4 h-4"></i>
+        </button>
+      </div>
+      <div id="drawer-body" class="p-5 space-y-4 overflow-y-auto flex-1"></div>
+    </div>
+  </div>
 
   <!-- Copy Answers Modal -->
   <div id="answers-modal" class="fixed inset-0 z-50 hidden items-center justify-center bg-black/70 backdrop-blur-sm p-4">

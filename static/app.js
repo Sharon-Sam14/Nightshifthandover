@@ -13,21 +13,27 @@ const STATE_LABELS = [
   'Healthy',
   'Unplanned Down',
   'Planned Maint',
-  'Sleeping Suspect',
-  'Missing Row',
+  'Sleeping',
+  'Missing',
   'Decommissioned',
 ];
 
 const state = {
+  activeView: 'towers', // 'towers' | 'timeline' | 'heatmap'
   overview: null,
   heatmap: null,
+  towers: [],
+  filteredTowers: [],
   filteredIndices: [],
   zoom: 1,
   pinnedCellId: null,
   hoverRow: -1,
   hoverCol: -1,
+  timelineBars: [],
   incTab: 'unplanned',
+  incMode: 'before',
   incSearch: '',
+  allIncidents: [],
   incidents: [],
   sleeping: [],
 };
@@ -53,15 +59,31 @@ function renderOverview(data) {
 
   document.getElementById('handover-badge').lastChild.textContent = `handover_ref: ${data.handover_ref}`;
   document.getElementById('speed-pill').querySelector('span').textContent =
-    `1w: ${formatNum(b.workers_1_rows_per_sec, 0)} r/s · 4w: ${formatNum(b.workers_4_rows_per_sec, 0)} r/s`;
+    `1w: ${formatNum(b.workers_1_rows_per_sec, 1)} r/s · 4w: ${formatNum(b.workers_4_rows_per_sec, 1)} r/s`;
 
   document.getElementById('kpi-a1').textContent = formatNum(s.clean_rows);
   document.getElementById('kpi-a1-sub').textContent = `${formatNum(s.duplicate_rows)} dupes removed`;
   document.getElementById('kpi-a2').textContent = `${formatNum(s.total_traffic_gb, 2)} GB`;
+  const cr = data.change_request;
+  if (cr && cr.applied) {
+    document.getElementById('kpi-a2-sub').textContent = `After CR (A6): ${formatNum(cr.after_traffic_gb, 2)} GB`;
+    document.getElementById('kpi-a3-sub').textContent = `${s.total_incidents} total · After CR (A7): ${cr.after_unplanned_incidents} unpl`;
+  } else {
+    document.getElementById('kpi-a3-sub').textContent = `${s.total_incidents} total (${s.planned_incidents} planned)`;
+  }
   document.getElementById('kpi-a3').textContent = formatNum(s.unplanned_incidents);
-  document.getElementById('kpi-a3-sub').textContent = `${s.total_incidents} total (${s.planned_incidents} planned)`;
   document.getElementById('kpi-a4').textContent = `${formatNum(s.mean_prb_util, 2)}%`;
   document.getElementById('kpi-a5').textContent = formatNum(s.sleeping_cells_count);
+
+  const crLines = cr && cr.applied
+    ? [
+        ``,
+        `--- Change Request (After kpi_late.csv + min_down=3) ---`,
+        `Late Rows: ${cr.late_rows_applied} applied / ${cr.late_rows_processed} processed`,
+        `A6 (Traffic After CR): ${cr.after_traffic_gb.toFixed(2)} GB`,
+        `A7 (Unplanned After CR): ${cr.after_unplanned_incidents} (${cr.after_total_incidents} total | ${cr.after_planned_incidents} planned)`,
+      ]
+    : [];
 
   const answersText = [
     `handover_ref: ${data.handover_ref}`,
@@ -69,7 +91,8 @@ function renderOverview(data) {
     `A2 (Total Downlink Traffic): ${s.total_traffic_gb.toFixed(2)} GB`,
     `A3 (Site Incidents): ${s.total_incidents} total | ${s.unplanned_incidents} unplanned | ${s.planned_incidents} planned`,
     `A4 (Mean PRB Util): ${s.mean_prb_util.toFixed(2)}%`,
-    `A5 (Sleeping Cells): ${s.sleeping_cells_count} (${state.sleeping.map(c => c.cell_id).join(', ') || 'MH6502-1'})`,
+    `A5 (Sleeping Cells): ${s.sleeping_cells_count} (${state.sleeping.map((c) => c.cell_id).join(', ') || 'MH6502-1'})`,
+    ...crLines,
     ``,
     `Data Dictionary Discrepancy:`,
     data.data_dictionary_note,
@@ -79,8 +102,361 @@ function renderOverview(data) {
   document.getElementById('answers-text').textContent = answersText;
 }
 
-// 2. Interactive 480x576 Canvas Heatmap
-function applyHeatmapFilters() {
+// 2. Build Tower Groupings (160 Towers x 3 Sectors)
+function buildTowers() {
+  const hm = state.heatmap;
+  const bySite = new Map();
+
+  hm.cells.forEach((cell, idx) => {
+    if (!bySite.has(cell.site_id)) {
+      bySite.set(cell.site_id, {
+        site_id: cell.site_id,
+        cluster: cell.cluster,
+        vendor: cell.vendor,
+        cells: [],
+        indices: [],
+      });
+    }
+    const t = bySite.get(cell.site_id);
+    t.cells.push(cell);
+    t.indices.push(idx);
+  });
+
+  const towers = Array.from(bySite.values()).map((t) => {
+    t.hasDown = t.cells.some((c) => c.down_intervals > 0);
+    t.hasSleeping = t.cells.some((c) => c.is_sleeping);
+    t.hasDecomm = t.cells.some((c) => c.status === 'decommissioned');
+    t.hasPlanned = t.indices.some((idx) => hm.matrix[idx].includes(2));
+    t.totalGb = t.cells.reduce((acc, c) => acc + c.total_gb, 0);
+
+    // Build 48 hourly summary buckets for compact bar across bottom of Tower Card
+    t.hourlyState = [];
+    for (let h = 0; h < 48; h++) {
+      let worst = 0; // priority: 1(D) > 3(S) > 2(P) > 5(X) > 4(M) > 0(H)
+      for (const idx of t.indices) {
+        const row = hm.matrix[idx];
+        for (let s = h * 12; s < (h + 1) * 12; s++) {
+          const code = row[s];
+          if (code === 1) worst = 1;
+          else if (code === 3 && worst !== 1) worst = 3;
+          else if (code === 2 && worst !== 1 && worst !== 3) worst = 2;
+          else if (code === 5 && worst === 0) worst = 5;
+        }
+      }
+      t.hourlyState.push(worst);
+    }
+    return t;
+  });
+
+  towers.sort((a, b) => a.cluster.localeCompare(b.cluster) || a.site_id.localeCompare(b.site_id));
+  state.towers = towers;
+}
+
+function cellPrimaryState(cell, idx) {
+  if (cell.is_sleeping) return 3;
+  if (cell.status === 'decommissioned') return 5;
+  const row = state.heatmap.matrix[idx];
+  if (row.includes(1)) return 1;
+  if (row.includes(2)) return 2;
+  return 0;
+}
+
+function renderTowers() {
+  const vendor = document.getElementById('hm-vendor').value;
+  const statusFilter = document.getElementById('hm-status').value;
+  const q = document.getElementById('hm-search').value.trim().toUpperCase();
+
+  const filtered = state.towers.filter((t) => {
+    if (vendor !== 'ALL' && t.vendor !== vendor) return false;
+    if (
+      q &&
+      !t.site_id.toUpperCase().includes(q) &&
+      !t.cluster.toUpperCase().includes(q) &&
+      !t.cells.some((c) => c.cell_id.toUpperCase().includes(q))
+    ) {
+      return false;
+    }
+    if (statusFilter === 'DOWN' && !t.hasDown) return false;
+    if (statusFilter === 'SLEEPING' && !t.hasSleeping) return false;
+    if (statusFilter === 'PLANNED' && !t.hasPlanned) return false;
+    if (statusFilter === 'DECOMM' && !t.hasDecomm) return false;
+    return true;
+  });
+
+  state.filteredTowers = filtered;
+  if (state.activeView === 'towers') {
+    document.getElementById('explorer-count').textContent = `${filtered.length} / ${state.towers.length} towers`;
+  }
+
+  const grid = document.getElementById('towers-grid');
+  if (!filtered.length) {
+    grid.innerHTML = '<div class="col-span-full py-10 text-center text-xs text-slate-500">No towers match current filter.</div>';
+    return;
+  }
+
+  grid.innerHTML = filtered
+    .map((t) => {
+      const borderCls = t.hasDown
+        ? 'border-rose-500/40 hover:border-rose-400'
+        : t.hasSleeping
+        ? 'border-amber-500/40 hover:border-amber-400'
+        : t.hasPlanned
+        ? 'border-sky-500/40 hover:border-sky-400'
+        : 'border-[#1e293b] hover:border-slate-600';
+
+      const pills = t.cells
+        .map((c, i) => {
+          const code = cellPrimaryState(c, t.indices[i]);
+          const sector = c.cell_id.split('-').pop();
+          const col = STATE_COLORS[code];
+          return `<span class="px-1.5 py-0.5 rounded text-[10px] font-mono font-medium" style="background:${col}22;color:${col};border:1px solid ${col}44" title="${c.cell_id}: ${STATE_LABELS[code]}">-${sector} ${STATE_LABELS[code].split(' ')[0]}</span>`;
+        })
+        .join('');
+
+      const barHtml = t.hourlyState
+        .map((code, h) => `<div class="flex-1 h-1.5 ${h === 24 ? 'ml-[1px]' : ''}" style="background:${STATE_COLORS[code]}"></div>`)
+        .join('');
+
+      return `
+        <button onclick="openTowerDrawer('${t.site_id}')" class="text-left rounded-xl bg-[#090d16] border ${borderCls} p-3 transition flex flex-col justify-between gap-2.5">
+          <div class="flex items-center justify-between gap-2 w-full">
+            <div>
+              <div class="font-mono font-bold text-xs text-white">${t.site_id}</div>
+              <div class="text-[11px] text-slate-400">${t.cluster} · ${t.vendor}</div>
+            </div>
+            <div class="text-right font-mono tabular-nums text-[11px] text-emerald-400">${t.totalGb.toFixed(1)} GB</div>
+          </div>
+          <div class="flex flex-wrap gap-1">${pills}</div>
+          <div class="w-full flex rounded overflow-hidden bg-slate-900" title="48h timeline (Day 1 | Day 2)">${barHtml}</div>
+        </button>
+      `;
+    })
+    .join('');
+}
+
+window.openTowerDrawer = function (siteId) {
+  const t = state.towers.find((x) => x.site_id === siteId);
+  if (!t) return;
+  document.getElementById('drawer-title').textContent = `${t.site_id} · ${t.cluster}`;
+  document.getElementById('drawer-subtitle').textContent = `Vendor: ${t.vendor} · 3 Sectors · 48h Total: ${t.totalGb.toFixed(2)} GB`;
+
+  const body = document.getElementById('drawer-body');
+  body.innerHTML = t.cells
+    .map((c, i) => {
+      const idx = t.indices[i];
+      const row = state.heatmap.matrix[idx];
+      const code = cellPrimaryState(c, idx);
+      const col = STATE_COLORS[code];
+
+      // 48h timeline strip (96 half-hour blocks for crisp display)
+      const blocks = [];
+      for (let b = 0; b < 96; b++) {
+        let blockCode = 0;
+        for (let s = b * 6; s < (b + 1) * 6; s++) {
+          const v = row[s];
+          if (v === 1) blockCode = 1;
+          else if (v === 3 && blockCode !== 1) blockCode = 3;
+          else if (v === 2 && blockCode !== 1 && blockCode !== 3) blockCode = 2;
+          else if (v === 5 && blockCode === 0) blockCode = 5;
+          else if (v === 4 && blockCode === 0) blockCode = 4;
+        }
+        blocks.push(`<div class="flex-1 h-4 ${b === 48 ? 'ml-0.5' : ''}" style="background:${STATE_COLORS[blockCode]}"></div>`);
+      }
+
+      return `
+        <div class="rounded-xl bg-[#090d16] border border-[#1e293b] p-4 space-y-3">
+          <div class="flex items-center justify-between">
+            <div>
+              <span class="font-mono font-bold text-sm text-white">${c.cell_id}</span>
+              <span class="ml-2 text-xs text-slate-400">${c.band_mhz} MHz</span>
+            </div>
+            <span class="px-2 py-0.5 rounded-full text-[11px] font-mono" style="background:${col}22;color:${col};border:1px solid ${col}44">${STATE_LABELS[code]}</span>
+          </div>
+
+          <div class="grid grid-cols-3 gap-2 text-xs font-mono tabular-nums">
+            <div class="p-2 rounded-lg bg-[#111827] border border-[#1e293b]">
+              <div class="text-slate-400 text-[10px]">48h Traffic</div>
+              <div class="text-emerald-400 font-semibold">${c.total_gb.toFixed(2)} GB</div>
+            </div>
+            <div class="p-2 rounded-lg bg-[#111827] border border-[#1e293b]">
+              <div class="text-slate-400 text-[10px]">Mean PRB</div>
+              <div class="text-sky-400 font-semibold">${c.mean_prb.toFixed(2)}%</div>
+            </div>
+            <div class="p-2 rounded-lg bg-[#111827] border border-[#1e293b]">
+              <div class="text-slate-400 text-[10px]">Down / Miss</div>
+              <div class="text-slate-200 font-semibold">${c.down_intervals} / ${c.missing_intervals}</div>
+            </div>
+          </div>
+
+          <div>
+            <div class="flex justify-between text-[10px] font-mono text-slate-400 mb-1">
+              <span>Day 1 (00:00Z)</span>
+              <span>Day 2 (00:00Z)</span>
+              <span>23:55Z</span>
+            </div>
+            <div class="flex rounded overflow-hidden border border-[#1e293b]">${blocks.join('')}</div>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  const drawer = document.getElementById('tower-drawer');
+  drawer.classList.remove('hidden');
+  drawer.classList.add('flex');
+};
+
+// 3. Tab 2: 48-Hour Network Timeline & Traffic Chart
+function drawTimeline() {
+  if (!state.overview || !state.allIncidents) return;
+  const canvas = document.getElementById('timeline-canvas');
+  const parentW = canvas.parentElement.clientWidth || 1100;
+  const width = Math.max(800, parentW);
+  const height = 420;
+  canvas.width = width;
+  canvas.height = height;
+
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#090d16';
+  ctx.fillRect(0, 0, width, height);
+
+  const padL = 56;
+  const padR = 16;
+  const plotW = width - padL - padR;
+  const trafficTop = 18;
+  const trafficH = 165;
+  const laneTop = 210;
+  const laneH = 190;
+
+  // Hourly traffic curve (48 hours)
+  const hourly = state.overview.summary.hourly_traffic_gb || [];
+  const maxGb = Math.max(100, ...hourly);
+
+  // Grid lines
+  ctx.strokeStyle = '#1e293b';
+  ctx.lineWidth = 1;
+  ctx.font = '10px JetBrains Mono, monospace';
+  ctx.fillStyle = '#64748b';
+  for (let i = 0; i <= 4; i++) {
+    const y = trafficTop + (trafficH * i) / 4;
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(width - padR, y);
+    ctx.stroke();
+    const val = Math.round(maxGb * (1 - i / 4));
+    ctx.fillText(`${val}G`, 6, y + 3);
+  }
+
+  if (hourly.length === 48) {
+    // Area fill
+    ctx.beginPath();
+    hourly.forEach((gb, h) => {
+      const x = padL + ((h + 0.5) / 48) * plotW;
+      const y = trafficTop + trafficH - (gb / maxGb) * trafficH;
+      if (h === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.lineTo(padL + (47.5 / 48) * plotW, trafficTop + trafficH);
+    ctx.lineTo(padL + (0.5 / 48) * plotW, trafficTop + trafficH);
+    ctx.closePath();
+    const grad = ctx.createLinearGradient(0, trafficTop, 0, trafficTop + trafficH);
+    grad.addColorStop(0, 'rgba(16, 185, 129, 0.35)');
+    grad.addColorStop(1, 'rgba(16, 185, 129, 0.02)');
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    // Line stroke
+    ctx.beginPath();
+    hourly.forEach((gb, h) => {
+      const x = padL + ((h + 0.5) / 48) * plotW;
+      const y = trafficTop + trafficH - (gb / maxGb) * trafficH;
+      if (h === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.strokeStyle = '#10b981';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+
+  // Swimlanes for 31 incidents
+  const t0 = Date.parse('2026-12-07T00:00:00Z');
+  const totalMs = 48 * 3600 * 1000;
+  const vendor = document.getElementById('hm-vendor').value;
+  const q = document.getElementById('hm-search').value.trim().toUpperCase();
+  const visibleInc = state.allIncidents.filter((inc) => {
+    if (vendor !== 'ALL' && inc.vendor !== vendor) return false;
+    if (q && !inc.site_id.toUpperCase().includes(q) && !inc.cluster.toUpperCase().includes(q)) return false;
+    return true;
+  });
+
+  if (state.activeView === 'timeline') {
+    document.getElementById('explorer-count').textContent = `${visibleInc.length} incidents across 48h`;
+  }
+
+  const uniqueSites = [...new Set(visibleInc.map((i) => i.site_id))];
+  const rowH = Math.max(5, Math.min(14, Math.floor(laneH / Math.max(1, uniqueSites.length))));
+  state.timelineBars = [];
+
+  visibleInc.forEach((inc) => {
+    const sIdx = uniqueSites.indexOf(inc.site_id);
+    const x1 = padL + ((Date.parse(inc.start_utc) - t0) / totalMs) * plotW;
+    const x2 = padL + ((Date.parse(inc.end_utc) - t0) / totalMs) * plotW;
+    const w = Math.max(4, x2 - x1);
+    const y = laneTop + sIdx * rowH;
+    ctx.fillStyle = inc.classification === 'planned' ? '#38bdf8' : '#f43f5e';
+    ctx.fillRect(x1, y, w, Math.max(3, rowH - 2));
+    state.timelineBars.push({ x: x1, y, w, h: Math.max(3, rowH - 2), inc });
+  });
+
+  // Day 1 / Day 2 Divider
+  const day2X = padL + plotW / 2;
+  ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+  ctx.setLineDash([4, 3]);
+  ctx.beginPath();
+  ctx.moveTo(day2X, trafficTop);
+  ctx.lineTo(day2X, height - 10);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle = '#cbd5e1';
+  ctx.fillText('Day 2 (00:00Z)', day2X + 6, trafficTop + 12);
+}
+
+function setupTimelineEvents() {
+  const canvas = document.getElementById('timeline-canvas');
+  const tooltip = document.getElementById('hm-tooltip');
+
+  canvas.addEventListener('mousemove', (e) => {
+    if (state.activeView !== 'timeline') return;
+    const rect = canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+
+    const hit = state.timelineBars.find((b) => x >= b.x - 2 && x <= b.x + b.w + 2 && y >= b.y - 2 && y <= b.y + b.h + 2);
+    if (hit) {
+      const inc = hit.inc;
+      const col = inc.classification === 'planned' ? '#38bdf8' : '#f43f5e';
+      tooltip.innerHTML = `
+        <div class="flex items-center justify-between gap-3 border-b border-slate-700 pb-1">
+          <span class="font-bold text-white">${inc.site_id} (${inc.vendor})</span>
+          <span class="px-1.5 py-0.5 rounded text-[10px]" style="background:${col}22;color:${col}">${inc.classification.toUpperCase()}</span>
+        </div>
+        <div class="text-slate-300">Cells: <span class="text-white">${inc.affected_cells.join(', ')}</span></div>
+        <div class="text-slate-400">UTC: <span class="text-slate-200">${inc.start_utc.slice(5, 16)} → ${inc.end_utc.slice(5, 16)}</span> (${inc.duration_mins}m)</div>
+        ${inc.ticket ? `<div class="text-sky-300">Ticket: ${inc.ticket}</div>` : ''}
+      `;
+      tooltip.style.left = `${Math.min(window.innerWidth - 270, e.clientX + 14)}px`;
+      tooltip.style.top = `${Math.min(window.innerHeight - 130, e.clientY + 14)}px`;
+      tooltip.classList.remove('hidden');
+    } else {
+      tooltip.classList.add('hidden');
+    }
+  });
+
+  canvas.addEventListener('mouseleave', () => tooltip.classList.add('hidden'));
+}
+
+// 4. Tab 3: Interactive 480x576 Canvas Heatmap
+function applyAllExplorerFilters() {
   if (!state.heatmap) return;
   const vendor = document.getElementById('hm-vendor').value;
   const statusFilter = document.getElementById('hm-status').value;
@@ -92,24 +468,29 @@ function applyHeatmapFilters() {
   for (let i = 0; i < cells.length; i++) {
     const c = cells[i];
     if (vendor !== 'ALL' && c.vendor !== vendor) continue;
-    if (q && !c.cell_id.toUpperCase().includes(q) && !c.site_id.toUpperCase().includes(q)) continue;
-
+    if (q && !c.cell_id.toUpperCase().includes(q) && !c.site_id.toUpperCase().includes(q) && !c.cluster.toUpperCase().includes(q)) continue;
     if (statusFilter === 'DOWN' && c.down_intervals === 0) continue;
     if (statusFilter === 'SLEEPING' && !c.is_sleeping) continue;
     if (statusFilter === 'PLANNED' && !matrix[i].includes(2)) continue;
-
+    if (statusFilter === 'DECOMM' && c.status !== 'decommissioned') continue;
     indices.push(i);
   }
   state.filteredIndices = indices;
-  document.getElementById('heatmap-count').textContent = `(${indices.length} / ${cells.length} cells)`;
-  drawHeatmap();
+
+  renderTowers();
+  if (state.activeView === 'heatmap') {
+    document.getElementById('explorer-count').textContent = `${indices.length} / ${cells.length} cells`;
+    drawHeatmap();
+  } else if (state.activeView === 'timeline') {
+    drawTimeline();
+  }
 }
 
 function drawHeatmap() {
   const hm = state.heatmap;
   if (!hm) return;
   const canvas = document.getElementById('heatmap-canvas');
-  const scrollBox = document.getElementById('heatmap-scroll');
+  const scrollBox = document.getElementById('view-heatmap');
   const baseWidth = Math.max(960, scrollBox.clientWidth || 1152);
   const width = Math.floor(baseWidth * state.zoom);
   const rowH = state.filteredIndices.length <= 60 ? 6 : 2;
@@ -134,7 +515,6 @@ function drawHeatmap() {
     const y = r * rowH;
     const isPinned = state.pinnedCellId && hm.cells[cellIdx].cell_id === state.pinnedCellId;
 
-    // Run-length batching per row for crisp 60fps rendering
     let c = 0;
     while (c < cols) {
       const code = rowArr[c];
@@ -152,7 +532,6 @@ function drawHeatmap() {
     }
   }
 
-  // Day 1 / Day 2 vertical divider at slot 288
   const day2X = Math.floor((288 / cols) * width) + 0.5;
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
   ctx.lineWidth = 1;
@@ -163,7 +542,6 @@ function drawHeatmap() {
   ctx.stroke();
   ctx.setLineDash([]);
 
-  // Hover crosshair
   if (state.hoverRow >= 0 && state.hoverRow < rows.length && state.hoverCol >= 0) {
     const hx = Math.floor(state.hoverCol * colW) + 0.5;
     const hy = state.hoverRow * rowH;
@@ -230,7 +608,7 @@ function setupHeatmapEvents() {
     const bar = document.getElementById('pinned-bar');
     if (state.pinnedCellId) {
       document.getElementById('pinned-label').textContent =
-        `Pinned: ${cell.cell_id} (${cell.site_id} · ${cell.vendor} · ${cell.total_gb} GB · ${cell.mean_prb}% PRB)`;
+        `Pinned: ${cell.cell_id} (${cell.site_id} · ${cell.vendor} · ${cell.total_gb} GB)`;
       bar.classList.remove('hidden');
       bar.classList.add('flex');
     } else {
@@ -248,9 +626,9 @@ function setupHeatmapEvents() {
     drawHeatmap();
   });
 
-  document.getElementById('hm-vendor').addEventListener('change', applyHeatmapFilters);
-  document.getElementById('hm-status').addEventListener('change', applyHeatmapFilters);
-  document.getElementById('hm-search').addEventListener('input', applyHeatmapFilters);
+  document.getElementById('hm-vendor').addEventListener('change', applyAllExplorerFilters);
+  document.getElementById('hm-status').addEventListener('change', applyAllExplorerFilters);
+  document.getElementById('hm-search').addEventListener('input', applyAllExplorerFilters);
 
   document.querySelectorAll('.zoom-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -263,12 +641,16 @@ function setupHeatmapEvents() {
     });
   });
 
-  window.addEventListener('resize', drawHeatmap);
+  window.addEventListener('resize', () => {
+    if (state.activeView === 'heatmap') drawHeatmap();
+    if (state.activeView === 'timeline') drawTimeline();
+  });
 }
 
-// 3. Incidents Explorer
+// 5. Incidents Explorer
 async function loadIncidents() {
   const params = new URLSearchParams();
+  params.set('mode', state.incMode);
   if (state.incTab !== 'all') params.set('classification', state.incTab);
   if (state.incSearch.trim()) params.set('search', state.incSearch.trim());
 
@@ -294,7 +676,7 @@ async function loadIncidents() {
         .join(' ');
 
       return `
-        <tr class="hover:bg-slate-800/40 cursor-pointer transition" onclick="focusSiteInHeatmap('${inc.site_id}')">
+        <tr class="hover:bg-slate-800/40 cursor-pointer transition" onclick="openTowerDrawer('${inc.site_id}')">
           <td class="py-2.5 px-3">
             <div class="font-mono font-semibold text-white">${inc.site_id}</div>
             <div class="text-[11px] text-slate-400">${inc.vendor} · ${inc.cluster}</div>
@@ -313,14 +695,7 @@ async function loadIncidents() {
     .join('');
 }
 
-window.focusSiteInHeatmap = function (siteId) {
-  const input = document.getElementById('hm-search');
-  input.value = siteId;
-  applyHeatmapFilters();
-  document.getElementById('heatmap-canvas').scrollIntoView({ behavior: 'smooth', block: 'center' });
-};
-
-// 4. Sleeping-Cell Suspects & Day 1 vs Day 2 Mini-Bar Chart
+// 6. Sleeping-Cell Suspects & Day 1 vs Day 2 Mini-Bar Chart
 function renderSleepingCells(data) {
   state.sleeping = data.sleeping_cells;
   const container = document.getElementById('sleeping-container');
@@ -339,7 +714,7 @@ function renderSleepingCells(data) {
           const h2 = Math.max(2, Math.round((d2 / maxGb) * 48));
           const isQuiet = d1 >= 0.05 && d2 < 0.005;
           return `
-            <div class="flex-1 flex flex-col items-center gap-0.5 group relative" title="Hour ${String(h).padStart(2, '0')}:00 UTC | Day1: ${d1.toFixed(2)} GB | Day2: ${d2.toFixed(2)} GB">
+            <div class="flex-1 flex flex-col items-center gap-0.5" title="Hour ${String(h).padStart(2, '0')}:00 UTC | Day1: ${d1.toFixed(2)} GB (PRB ${sc.day1_hourly_prb[h]}%) | Day2: ${d2.toFixed(2)} GB (PRB ${sc.day2_hourly_prb[h]}%)">
               <div class="w-full flex items-end justify-center gap-[1px] h-12">
                 <div class="w-1/2 rounded-t-sm bg-emerald-500/80" style="height:${h1}px"></div>
                 <div class="w-1/2 rounded-t-sm ${isQuiet ? 'bg-amber-400' : 'bg-sky-400/80'}" style="height:${h2}px"></div>
@@ -359,8 +734,8 @@ function renderSleepingCells(data) {
               </div>
               <div class="text-xs text-slate-400 mt-0.5">${sc.site_id} · ${sc.vendor} · ${sc.cluster} · ${sc.band_mhz} MHz</div>
             </div>
-            <button onclick="focusSiteInHeatmap('${sc.cell_id}')" class="px-2.5 py-1 rounded-lg text-[11px] bg-slate-800 hover:bg-slate-700 text-slate-200 font-mono">
-              Locate
+            <button onclick="openTowerDrawer('${sc.site_id}')" class="px-2.5 py-1 rounded-lg text-[11px] bg-slate-800 hover:bg-slate-700 text-slate-200 font-mono">
+              Inspect Tower
             </button>
           </div>
 
@@ -395,8 +770,36 @@ function renderSleepingCells(data) {
     .join('');
 }
 
-// 5. Modal & Tab Wiring
+// 7. View Tabs, Drawer & Modal Wiring
 function setupUIControls() {
+  document.querySelectorAll('.view-tab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.activeView = btn.dataset.view;
+      document.querySelectorAll('.view-tab').forEach((b) => {
+        b.className = 'view-tab inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-slate-400 hover:text-white border border-transparent';
+      });
+      btn.className = 'view-tab inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-sky-500/20 text-sky-300 border border-sky-500/30';
+
+      document.getElementById('view-towers').classList.toggle('hidden', state.activeView !== 'towers');
+      document.getElementById('view-timeline').classList.toggle('hidden', state.activeView !== 'timeline');
+      document.getElementById('view-heatmap').classList.toggle('hidden', state.activeView !== 'heatmap');
+      document.getElementById('zoom-controls').classList.toggle('hidden', state.activeView !== 'heatmap');
+
+      applyAllExplorerFilters();
+    });
+  });
+
+  document.querySelectorAll('.inc-mode').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.incMode = btn.dataset.mode;
+      document.querySelectorAll('.inc-mode').forEach((b) => {
+        b.className = 'inc-mode px-2 py-1 rounded text-slate-400 hover:text-white';
+      });
+      btn.className = 'inc-mode px-2 py-1 rounded bg-slate-700 text-white font-medium';
+      loadIncidents();
+    });
+  });
+
   document.querySelectorAll('.inc-tab').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.incTab = btn.dataset.tab;
@@ -417,6 +820,18 @@ function setupUIControls() {
   document.getElementById('inc-search').addEventListener('input', (e) => {
     state.incSearch = e.target.value;
     loadIncidents();
+  });
+
+  const drawer = document.getElementById('tower-drawer');
+  document.getElementById('close-drawer-btn').addEventListener('click', () => {
+    drawer.classList.add('hidden');
+    drawer.classList.remove('flex');
+  });
+  drawer.addEventListener('click', (e) => {
+    if (e.target === drawer) {
+      drawer.classList.add('hidden');
+      drawer.classList.remove('flex');
+    }
   });
 
   const modal = document.getElementById('answers-modal');
@@ -448,18 +863,22 @@ async function init() {
   lucide.createIcons();
   setupUIControls();
   setupHeatmapEvents();
+  setupTimelineEvents();
 
-  const [sleepingData, overviewData, heatmapData] = await Promise.all([
+  const [sleepingData, overviewData, heatmapData, allIncData] = await Promise.all([
     fetchJSON('/api/sleeping-cells'),
     fetchJSON('/api/overview'),
     fetchJSON('/api/heatmap'),
+    fetchJSON('/api/incidents'),
   ]);
 
+  state.allIncidents = allIncData.incidents;
   renderSleepingCells(sleepingData);
   renderOverview(overviewData);
 
   state.heatmap = heatmapData;
-  applyHeatmapFilters();
+  buildTowers();
+  applyAllExplorerFilters();
   await loadIncidents();
 }
 

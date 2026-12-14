@@ -10,6 +10,8 @@ import zlib
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
+from pathlib import Path
+
 from src.config import (
     DATA_DIR,
     DAY2_START_SLOT,
@@ -21,7 +23,7 @@ from src.config import (
     TOTAL_SLOTS,
     VENDOR_PRB_SCALE,
 )
-from src.db import get_connection, init_db, save_results
+from src.db import get_connection, init_db, save_change_request_results, save_results
 
 
 def parse_utc_iso(ts_str: str) -> datetime:
@@ -81,6 +83,7 @@ def process_site_group(
     site_rows: dict[str, list[tuple]],
     cells_meta: dict[str, dict],
     maint_windows: dict[str, list[dict]],
+    min_down_intervals: int = 2,
 ) -> dict:
     """
     Process all cells belonging to a subset of sites independently.
@@ -88,11 +91,13 @@ def process_site_group(
     """
     clean_rows = 0
     total_bytes = 0
+    network_hourly_bytes = [0] * 48
     prb_sum = 0.0
     prb_count = 0
     incidents_out = []
     sleeping_out = []
     cell_matrix_out = []
+    clean_readings_out = []
 
     # Group cell metadata by site_id so we also account for cells with missing intervals
     site_to_cells: dict[str, list[dict]] = defaultdict(list)
@@ -124,6 +129,8 @@ def process_site_group(
                     dedup[ts_str] = (seq, dl_bytes, prb_raw, avail_sec)
 
             clean_rows += len(dedup)
+            for ts_str, (seq, dl_bytes, prb_raw, avail_sec) in dedup.items():
+                clean_readings_out.append((cid, ts_str, seq, dl_bytes, prb_raw, avail_sec))
 
             # Rule R2: Sort readings by UTC timestamp before computing deltas or runs
             sorted_readings = sorted(
@@ -173,6 +180,7 @@ def process_site_group(
 
                 hour_idx = slot // 12
                 hourly_bytes[hour_idx] += delta
+                network_hourly_bytes[hour_idx] += delta
                 if avail_sec > 0:
                     hourly_avail_pos[hour_idx] += 1
 
@@ -193,7 +201,7 @@ def process_site_group(
                 else:
                     slots[slot] = "H"
 
-            # Rule R5: Identify runs of 2+ consecutive down intervals for this cell
+            # Rule R5: Identify runs of >= min_down_intervals consecutive down intervals
             if down_slots:
                 run_start = down_slots[0]
                 run_prev = down_slots[0]
@@ -201,11 +209,11 @@ def process_site_group(
                     if s == run_prev + 1:
                         run_prev = s
                     else:
-                        if run_prev - run_start + 1 >= 2:
+                        if run_prev - run_start + 1 >= min_down_intervals:
                             site_cell_runs.append((run_start, run_prev + 1, cid))
                         run_start = s
                         run_prev = s
-                if run_prev - run_start + 1 >= 2:
+                if run_prev - run_start + 1 >= min_down_intervals:
                     site_cell_runs.append((run_start, run_prev + 1, cid))
 
             # Sleeping-cell detection (Day 2):
@@ -334,11 +342,13 @@ def process_site_group(
     return {
         "clean_rows": clean_rows,
         "total_bytes": total_bytes,
+        "network_hourly_bytes": network_hourly_bytes,
         "prb_sum": prb_sum,
         "prb_count": prb_count,
         "incidents": incidents_out,
         "sleeping_cells": sleeping_out,
         "cell_matrix": cell_matrix_out,
+        "clean_readings": clean_readings_out,
     }
 
 
@@ -418,21 +428,26 @@ def run_pipeline(workers: int) -> dict:
     # Collect results from all workers
     clean_rows = 0
     total_bytes = 0
+    network_hourly_bytes = [0] * 48
     prb_sum = 0.0
     prb_count = 0
     incidents = []
     sleeping_cells = []
     cell_matrix = []
+    clean_readings = []
 
     for _ in range(workers):
         res = out_queue.get()
         clean_rows += res["clean_rows"]
         total_bytes += res["total_bytes"]
+        for h in range(48):
+            network_hourly_bytes[h] += res["network_hourly_bytes"][h]
         prb_sum += res["prb_sum"]
         prb_count += res["prb_count"]
         incidents.extend(res["incidents"])
         sleeping_cells.extend(res["sleeping_cells"])
         cell_matrix.extend(res["cell_matrix"])
+        clean_readings.extend(res["clean_readings"])
 
     for p in procs:
         p.join()
@@ -461,12 +476,13 @@ def run_pipeline(workers: int) -> dict:
         "workers": workers,
         "elapsed_sec": elapsed,
         "rows_per_sec": rows_per_sec,
+        "hourly_traffic_gb": json.dumps([round(b / GB_DIVISOR, 2) for b in network_hourly_bytes]),
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
 
     conn = get_connection()
     init_db(conn)
-    save_results(conn, summary_row, incidents, sleeping_cells, cell_matrix)
+    save_results(conn, summary_row, incidents, sleeping_cells, cell_matrix, clean_readings)
     conn.close()
 
     log_payload = {
@@ -487,11 +503,120 @@ def run_pipeline(workers: int) -> dict:
     return summary_row
 
 
+def apply_late_feed(late_csv_path: str, min_down_intervals: int = 3) -> dict:
+    """
+    Incremental Change Request mode:
+    Stream ONLY `late_csv_path` (never re-read kpi_5min.csv), upsert into `clean_readings`
+    keeping highest `ingest_seq` (R1), then recompute A6 (traffic GB) and A7 (unplanned
+    incidents with `min_down_intervals = 3`) from persisted clean_readings in SQLite.
+    """
+    t0 = time.perf_counter()
+    correlation_id = str(uuid.uuid4())[:8]
+    late_path = Path(late_csv_path)
+
+    cells_meta = load_cells()
+    maint_windows = load_maintenance()
+    cell_to_site = {cid: c["site_id"] for cid, c in cells_meta.items()}
+
+    conn = get_connection()
+    summary_before = dict(conn.execute("SELECT * FROM summary WHERE id = 1").fetchone())
+
+    # Stream ONLY kpi_late.csv row-by-row via csv.DictReader
+    late_rows_processed = 0
+    late_rows_applied = 0
+    with conn:
+        with late_path.open("r", encoding="utf-8", newline="") as f:
+            for row in csv.DictReader(f):
+                late_rows_processed += 1
+                cid = row["cell_id"]
+                ts_str = row["ts"]
+                seq = int(row["ingest_seq"])
+                dl_bytes = int(row["dl_bytes_total"])
+                prb_raw = row["prb_util"].strip()
+                avail_sec = int(row["avail_sec"])
+
+                existing = conn.execute(
+                    "SELECT ingest_seq FROM clean_readings WHERE cell_id = ? AND ts = ?",
+                    (cid, ts_str),
+                ).fetchone()
+                if existing is None or seq > existing["ingest_seq"]:
+                    conn.execute(
+                        """
+                        INSERT INTO clean_readings (
+                            cell_id, ts, ingest_seq, dl_bytes_total, prb_util, avail_sec
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(cell_id, ts) DO UPDATE SET
+                            ingest_seq = excluded.ingest_seq,
+                            dl_bytes_total = excluded.dl_bytes_total,
+                            prb_util = excluded.prb_util,
+                            avail_sec = excluded.avail_sec
+                        """,
+                        (cid, ts_str, seq, dl_bytes, prb_raw, avail_sec),
+                    )
+                    late_rows_applied += 1
+
+    # Load merged clean_readings from SQLite (no kpi_5min.csv re-read) and recompute A6 & A7
+    site_rows: dict[str, list[tuple]] = defaultdict(list)
+    for r in conn.execute("SELECT cell_id, ts, ingest_seq, dl_bytes_total, prb_util, avail_sec FROM clean_readings"):
+        cid = r["cell_id"]
+        site_id = cell_to_site[cid]
+        site_rows[site_id].append(
+            (cid, r["ts"], r["ingest_seq"], r["dl_bytes_total"], r["prb_util"], r["avail_sec"])
+        )
+
+    res = process_site_group(site_rows, cells_meta, maint_windows, min_down_intervals=min_down_intervals)
+    incidents_after = sorted(res["incidents"], key=lambda x: (x["start_ts"], x["site_id"]))
+    after_traffic_gb = round(res["total_bytes"] / GB_DIVISOR, 2)
+    after_planned = sum(1 for i in incidents_after if i["classification"] == "planned")
+    after_unplanned = len(incidents_after) - after_planned
+
+    cr_row = {
+        "applied": 1,
+        "late_file": str(late_path),
+        "late_rows_processed": late_rows_processed,
+        "late_rows_applied": late_rows_applied,
+        "min_down_intervals": min_down_intervals,
+        "before_traffic_gb": summary_before["total_traffic_gb"],
+        "before_unplanned_incidents": summary_before["unplanned_incidents"],
+        "after_traffic_gb": after_traffic_gb,
+        "after_total_incidents": len(incidents_after),
+        "after_planned_incidents": after_planned,
+        "after_unplanned_incidents": after_unplanned,
+        "applied_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    save_change_request_results(conn, cr_row, incidents_after)
+    conn.close()
+
+    elapsed = round(time.perf_counter() - t0, 3)
+    log_payload = {
+        "correlation_id": correlation_id,
+        "mode": "apply_late",
+        "late_file": str(late_path),
+        "elapsed_sec": elapsed,
+        "late_rows_processed": late_rows_processed,
+        "late_rows_applied": late_rows_applied,
+        "min_down_intervals": min_down_intervals,
+        "before_A2_traffic_gb": summary_before["total_traffic_gb"],
+        "before_A3_unplanned": summary_before["unplanned_incidents"],
+        "A6_after_traffic_gb": after_traffic_gb,
+        "A7_after_unplanned": after_unplanned,
+        "after_total_incidents": len(incidents_after),
+        "after_planned": after_planned,
+    }
+    print(json.dumps(log_payload, indent=2))
+    return cr_row
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="DigiPlus NOC Night Shift Handover Pipeline")
     parser.add_argument("--workers", type=int, default=4, help="Number of site-partitioned worker processes")
+    parser.add_argument("--apply-late", type=str, default=None, help="Path to late CSV feed for incremental Change Request")
+    parser.add_argument("--min-down", type=int, default=3, help="Min consecutive down intervals for --apply-late (default 3)")
     args = parser.parse_args()
-    run_pipeline(max(1, args.workers))
+    if args.apply_late:
+        apply_late_feed(args.apply_late, min_down_intervals=max(1, args.min_down))
+    else:
+        run_pipeline(max(1, args.workers))
 
 
 if __name__ == "__main__":
